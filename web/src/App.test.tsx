@@ -586,6 +586,59 @@ describe("application shell", () => {
     sessionStorage.clear();
   });
 
+  it("edits the account name and uses it for new chat messages", async () => {
+    sessionStorage.clear();
+    const requests: Array<{ url: string; method: string; body?: string }> = [];
+    vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      requests.push({ url, method, body: typeof init?.body === "string" ? init.body : undefined });
+      if (url.startsWith("/api/health")) {
+        return new Response(JSON.stringify({ level: "success", message: "ready" }), { status: 200 });
+      }
+      if (url.startsWith("/api/auth/me") && method === "PATCH") {
+        return new Response(JSON.stringify({
+          id: 1, provider: "google", name: "Test user", display_name: "Chosen investigator",
+          email: "test@example.com", picture: null, role: "user",
+        }), { status: 200 });
+      }
+      if (url.startsWith("/api/chat/messages") && method === "POST") {
+        return new Response(JSON.stringify({ message_id: 1, reply_id: 2 }), { status: 202 });
+      }
+      if (url.startsWith("/api/chat/messages") && requests.some((sent) => sent.method === "POST")) {
+        return new Response(JSON.stringify([{
+          id: 1, case_id: 0, role: "user", content: "A new message", status: "ok", error: null, reply_to: null, attachments: [],
+        }]), { status: 200 });
+      }
+      if (url.startsWith("/api/cases")) {
+        return new Response(JSON.stringify(cases), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+    renderApp("/cases?lang=en");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Account: Test user" }));
+    const account = screen.getByRole("dialog", { name: "Account details" });
+    expect(within(account).getByText("test@example.com")).toBeInTheDocument();
+    expect(within(account).getByText("Google")).toBeInTheDocument();
+    fireEvent.change(within(account).getByLabelText("Investigator name"), {
+      target: { value: "Chosen investigator" },
+    });
+    fireEvent.click(within(account).getByRole("button", { name: "Save name" }));
+    expect(await within(account).findByRole("status")).toHaveTextContent("Name updated.");
+    expect(requests.find(({ method, url }) => method === "PATCH" && url.startsWith("/api/auth/me"))?.body)
+      .toBe(JSON.stringify({ display_name: "Chosen investigator" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Open the assistant" }));
+    const chat = await screen.findByRole("dialog", { name: "Alpha assistant" });
+    fireEvent.change(within(chat).getByPlaceholderText("Write a message or attach a file…"), {
+      target: { value: "A new message" },
+    });
+    fireEvent.click(within(chat).getByRole("button", { name: "Send" }));
+    expect(await within(chat).findByText("Chosen investigator")).toBeInTheDocument();
+    sessionStorage.clear();
+  });
+
   it("applies a change proposed in the conversation only after it is confirmed", async () => {
     sessionStorage.clear();
     const action = {
@@ -660,5 +713,22 @@ describe("application shell", () => {
     fireEvent.click(screen.getByRole("link", { name: /^Alpha/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Leave page" }));
     expect(await screen.findByRole("heading", { name: "All cases" })).toBeInTheDocument();
+  });
+
+  it("shows an error when sign-out fails", async () => {
+    vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/auth/logout") return new Response("{}", { status: 500 });
+      if (String(input).startsWith("/api/health")) {
+        return new Response(JSON.stringify({ level: "success", message: "ready" }), { status: 200 });
+      }
+      if (String(input).startsWith("/api/cases")) {
+        return new Response(JSON.stringify(cases), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+    renderApp("/cases?lang=en");
+    fireEvent.click(await screen.findByRole("button", { name: "Account: Test user" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Unable to sign out. Please try again.");
   });
 });

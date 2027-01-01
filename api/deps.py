@@ -1,4 +1,15 @@
+import hashlib
+
 from fastapi import Request
+
+import db
+
+SESSION_COOKIE = "alpha_session"
+
+
+def authenticated_user(request: Request):
+    token = request.cookies.get(SESSION_COOKIE, "")
+    return db.get_auth_user(hashlib.sha256(token.encode("utf-8")).hexdigest()) if token else None
 
 
 def get_language(request: Request):

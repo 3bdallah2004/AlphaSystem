@@ -29,6 +29,21 @@ ALPHA_WORKER = (os.getenv("ALPHA_WORKER") or "api").strip() or "api"
 WORKSPACE_COOKIE_SECURE = (os.getenv("ALPHA_COOKIE_SECURE") or "0").strip().lower() in (
     "1", "true", "yes", "on"
 )
+FACEBOOK_APP_ID = (os.getenv("FACEBOOK_APP_ID") or "").strip()
+FACEBOOK_APP_SECRET = (os.getenv("FACEBOOK_APP_SECRET") or "").strip()
+GOOGLE_CLIENT_ID = (os.getenv("GOOGLE_CLIENT_ID") or "").strip()
+GOOGLE_CLIENT_SECRET = (os.getenv("GOOGLE_CLIENT_SECRET") or "").strip()
+ALPHA_PUBLIC_URL = (os.getenv("ALPHA_PUBLIC_URL") or "").strip().rstrip("/")
+# Comma-separated emails allowed to sign in. Empty lets in anyone the provider app accepts.
+ALLOWED_EMAILS = frozenset(
+    part.strip().lower() for part in (os.getenv("ALPHA_ALLOWED_EMAILS") or "").split(",") if part.strip()
+)
+# Lets visitors create their own username and password account on the login page.
+SIGNUP_ENABLED = (os.getenv("ALPHA_SIGNUP_ENABLED") or "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def email_allowed(email):
+    return not ALLOWED_EMAILS or (email or "").strip().lower() in ALLOWED_EMAILS
 
 # ── Model providers ───────────────────────────────────────────────────────────
 # Any number of OpenAI-compatible providers can be configured, tried in order. When one

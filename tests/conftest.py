@@ -5,6 +5,7 @@ import time and db.py binds DB_PATH at import as well.
 """
 import hashlib
 import os
+import secrets
 import sys
 import tempfile
 from pathlib import Path
@@ -21,6 +22,8 @@ _TMP = tempfile.mkdtemp(prefix="alpha-tests-")
 os.environ["ALPHA_DB_PATH"] = str(Path(_TMP) / "test.db")
 os.environ["ALPHA_ATTACHMENTS_DIR"] = str(Path(_TMP) / "attachments")
 os.environ["ALPHA_COOKIE_SECURE"] = "0"
+os.environ["ALPHA_ALLOWED_EMAILS"] = ""
+os.environ["ALPHA_SIGNUP_ENABLED"] = "0"
 os.environ["ALPHA_VISION_ENABLED"] = "1"
 
 if LIVE:
@@ -47,7 +50,19 @@ def database(monkeypatch):
     import db as db_module
     import attachments
 
-    workspace_id = hashlib.sha256(("a" * 64).encode("ascii")).hexdigest()
+    session_token = "test-auth-session-token"
+    with db_module.workspace(None):
+        shared_path = Path(db_module.current_db_path())
+        shared_path.unlink(missing_ok=True)
+        db_module.init_db()
+        user = db_module.upsert_oauth_user("google", "test-google-user")
+        db_module.create_auth_session(
+            user["id"],
+            hashlib.sha256(session_token.encode("utf-8")).hexdigest(),
+            60 * 60,
+        )
+
+    workspace_id = hashlib.sha256(f"user:{user['id']}".encode("ascii")).hexdigest()
     with db_module.workspace(workspace_id):
         path = Path(db_module.current_db_path())
         path.unlink(missing_ok=True)
@@ -55,6 +70,31 @@ def database(monkeypatch):
         monkeypatch.setattr(attachments, "ATTACHMENTS_DIR", db_module.current_attachments_dir())
         yield db_module
         path.unlink(missing_ok=True)
+    with db_module.workspace(None):
+        shared_path.unlink(missing_ok=True)
+
+
+@pytest.fixture()
+def auth_cookie(database):
+    return {"alpha_session": "test-auth-session-token"}
+
+
+@pytest.fixture()
+def auth_cookie_factory(database):
+    import db as db_module
+
+    def create_cookie():
+        session_token = secrets.token_urlsafe(32)
+        with db_module.workspace(None):
+            user = db_module.upsert_oauth_user("google", secrets.token_urlsafe(16))
+            db_module.create_auth_session(
+                user["id"],
+                hashlib.sha256(session_token.encode("utf-8")).hexdigest(),
+                60 * 60,
+            )
+        return {"alpha_session": session_token}
+
+    return create_cookie
 
 
 @pytest.fixture()

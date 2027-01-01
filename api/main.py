@@ -20,15 +20,27 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 import db
+from api.deps import SESSION_COOKIE
 from config import ALPHA_WORKER, WORKSPACE_COOKIE_SECURE
 from i18n import t
 
-from api.routes import attachments, cases, messages, meta
+from api.routes import attachments, auth, cases, messages, meta
 
 log = logging.getLogger(__name__)
-WORKSPACE_COOKIE = "alpha_workspace"
-WORKSPACE_COOKIE_MAX_AGE = 60 * 60 * 24 * 365
-WORKSPACE_TOKEN_RE = re.compile(r"^[a-f0-9]{64}$")
+
+
+async def send_private_json(send, status_code, code, message):
+    import json
+    body = json.dumps({"error": {"code": code, "message": message}}).encode("utf-8")
+    await send({
+        "type": "http.response.start",
+        "status": status_code,
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"cache-control", b"private, no-store"),
+        ],
+    })
+    await send({"type": "http.response.body", "body": body})
 
 
 class WorkspaceIsolationMiddleware:
@@ -51,11 +63,20 @@ class WorkspaceIsolationMiddleware:
             return
 
         request = StarletteRequest(scope, receive)
-        workspace_token = request.cookies.get(WORKSPACE_COOKIE, "")
-        new_cookie = not WORKSPACE_TOKEN_RE.fullmatch(workspace_token)
-        if new_cookie:
-            workspace_token = secrets.token_hex(32)
-        workspace_id = hashlib.sha256(workspace_token.encode("ascii")).hexdigest()
+        session_token = request.cookies.get(SESSION_COOKIE, "")
+        if not session_token:
+            await send_private_json(send, 401, "login_required",
+                                    "يجب تسجيل الدخول أولاً." if "ar" in request.headers.get("accept-language", "").lower()
+                                    else "Please sign in first.")
+            return
+        session_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
+        user = db.get_auth_user(session_hash)
+        if not user:
+            await send_private_json(send, 401, "login_required",
+                                    "يجب تسجيل الدخول أولاً." if "ar" in request.headers.get("accept-language", "").lower()
+                                    else "Please sign in first.")
+            return
+        workspace_id = hashlib.sha256(f"user:{user['id']}".encode("ascii")).hexdigest()
         interrupted_error = f"{t('ar', 'interrupted')}\n{t('en', 'interrupted')}"
 
         with db.workspace(workspace_id):
@@ -66,20 +87,6 @@ class WorkspaceIsolationMiddleware:
                     headers = [(key, value) for key, value in message.get("headers", [])
                                if key.lower() != b"cache-control"]
                     headers.append((b"cache-control", b"private, no-store"))
-                    if new_cookie:
-                        cookie_response = StarletteResponse()
-                        cookie_response.set_cookie(
-                            WORKSPACE_COOKIE,
-                            workspace_token,
-                            max_age=WORKSPACE_COOKIE_MAX_AGE,
-                            httponly=True,
-                            secure=WORKSPACE_COOKIE_SECURE,
-                            samesite="lax",
-                            path="/api",
-                        )
-                        cookie_header = next((value for key, value in cookie_response.raw_headers
-                                              if key.lower() == b"set-cookie"), b"")
-                        headers.append((b"set-cookie", cookie_header))
                     message["headers"] = headers
                 await send(message)
 
@@ -96,6 +103,7 @@ async def lifespan(_app):
 
 app = FastAPI(title="Alpha API", version="1.0.0", lifespan=lifespan)
 app.include_router(meta.router, prefix="/api")
+app.include_router(auth.router, prefix="/api")
 app.include_router(cases.router, prefix="/api")
 app.include_router(attachments.router, prefix="/api")
 app.include_router(messages.router, prefix="/api")

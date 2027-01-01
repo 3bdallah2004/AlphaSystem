@@ -1,0 +1,25 @@
+# For a server where Coolify's Traefik proxy already owns ports 80 and 443.
+# Use instead of docker-compose.prod.yml. Traefik obtains and renews the certificate for DOMAIN.
+services:
+  web:
+    networks:
+      - default
+      - coolify
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: coolify
+      traefik.http.middlewares.alpha-https.redirectscheme.scheme: https
+      traefik.http.routers.alpha-http.entrypoints: http
+      traefik.http.routers.alpha-http.rule: Host(`${DOMAIN:?Set DOMAIN in .env}`)
+      traefik.http.routers.alpha-http.middlewares: alpha-https
+      traefik.http.routers.alpha-http.service: alpha-web
+      traefik.http.routers.alpha.entrypoints: https
+      traefik.http.routers.alpha.rule: Host(`${DOMAIN}`)
+      traefik.http.routers.alpha.service: alpha-web
+      traefik.http.routers.alpha.tls: "true"
+      traefik.http.routers.alpha.tls.certresolver: letsencrypt
+      traefik.http.services.alpha-web.loadbalancer.server.port: "80"
+
+networks:
+  coolify:
+    external: true

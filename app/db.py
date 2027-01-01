@@ -8,6 +8,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 
+import config
 from config import DB_PATH
 
 _workspace_id = contextvars.ContextVar("alpha_workspace_id", default=None)
@@ -44,6 +45,123 @@ def current_attachments_dir():
 
         return ATTACHMENTS_DIR
     return os.path.join(os.path.dirname(current_db_path()), "attachments")
+
+
+def upsert_oauth_user(provider, provider_user_id, name=None, email=None, picture=None):
+    with workspace(None):
+        with db() as conn:
+            conn.execute(
+                """
+                INSERT INTO users (provider, provider_user_id, name, email, picture)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(provider, provider_user_id) DO UPDATE SET
+                    name=excluded.name,
+                    email=excluded.email,
+                    picture=excluded.picture
+                """,
+                (provider, provider_user_id, name, email, picture),
+            )
+            row = conn.execute(
+                "SELECT * FROM users WHERE provider=? AND provider_user_id=?",
+                (provider, provider_user_id),
+            ).fetchone()
+    return dict(row)
+
+
+def get_password_user(username):
+    with workspace(None):
+        with db() as conn:
+            row = conn.execute("SELECT * FROM users WHERE provider='password' AND provider_user_id=?",
+                               (username,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_password_users():
+    with workspace(None):
+        with db() as conn:
+            rows = conn.execute("SELECT * FROM users WHERE provider='password' ORDER BY provider_user_id").fetchall()
+    return [dict(row) for row in rows]
+
+
+def create_password_user(username, password_hash, recovery_hash):
+    """The new account, or None when the username is taken. A removed account still holds its
+    username: whoever registered it again would otherwise get its cases."""
+    with workspace(None):
+        with db() as conn:
+            created = conn.execute(
+                """
+                INSERT INTO users (provider, provider_user_id, name, password_hash, recovery_hash)
+                VALUES ('password', ?, ?, ?, ?)
+                ON CONFLICT(provider, provider_user_id) DO NOTHING
+                """,
+                (username, username, password_hash, recovery_hash),
+            ).rowcount
+    return get_password_user(username) if created else None
+
+
+def set_password_user(username, password_hash, recovery_hash=None):
+    """Create the account or change its password, and end its open sessions. None disables it."""
+    with workspace(None):
+        with db() as conn:
+            conn.execute(
+                """
+                INSERT INTO users (provider, provider_user_id, name, password_hash, recovery_hash)
+                VALUES ('password', ?, ?, ?, ?)
+                ON CONFLICT(provider, provider_user_id) DO UPDATE SET
+                    password_hash=excluded.password_hash,
+                    recovery_hash=excluded.recovery_hash
+                """,
+                (username, username, password_hash, recovery_hash),
+            )
+            conn.execute(
+                """
+                DELETE FROM auth_sessions WHERE user_id =
+                    (SELECT id FROM users WHERE provider='password' AND provider_user_id=?)
+                """,
+                (username,),
+            )
+
+
+def create_auth_session(user_id, token_hash, lifetime_seconds):
+    expires = datetime.datetime.utcnow() + datetime.timedelta(seconds=lifetime_seconds)
+    with workspace(None):
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+                (token_hash, user_id, expires.isoformat(" ")),
+            )
+
+
+def get_auth_user(token_hash):
+    with workspace(None):
+        with db() as conn:
+            row = conn.execute(
+                """
+                SELECT u.* FROM auth_sessions s
+                JOIN users u ON u.id=s.user_id
+                WHERE s.token_hash=? AND s.expires_at > ?
+                """,
+                (token_hash, datetime.datetime.utcnow().isoformat(" ")),
+            ).fetchone()
+    # Checked on every request, so removing an email also ends that person's open sessions.
+    # Password accounts are created by the administrator, so the email list does not apply.
+    if row and (row["provider"] == "password" or config.email_allowed(row["email"])):
+        return dict(row)
+    return None
+
+
+def update_auth_user_display_name(user_id, display_name):
+    with workspace(None):
+        with db() as conn:
+            conn.execute("UPDATE users SET display_name=? WHERE id=?", (display_name, user_id))
+            row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def delete_auth_session(token_hash):
+    with workspace(None):
+        with db() as conn:
+            conn.execute("DELETE FROM auth_sessions WHERE token_hash=?", (token_hash,))
 
 
 def initialize_workspace(error, worker):
@@ -83,6 +201,36 @@ def db():
 def init_db():
     with db() as conn:
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL,
+                provider_user_id TEXT NOT NULL,
+                name TEXT,
+                display_name TEXT,
+                email TEXT,
+                picture TEXT,
+                role TEXT NOT NULL DEFAULT 'user',
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(provider, provider_user_id)
+            )
+        """)
+        user_columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
+        if "display_name" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN display_name TEXT")
+        for column in ("password_hash", "recovery_hash"):
+            if column not in user_columns:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                expires_at DATETIME NOT NULL,
+                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS auth_sessions_user ON auth_sessions(user_id)")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS investigations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -142,7 +290,8 @@ def init_db():
                 error TEXT,
                 reply_to INTEGER,
                 timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-                worker TEXT
+                worker TEXT,
+                author_name TEXT
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS messages_case ON messages(case_id)")
@@ -151,6 +300,8 @@ def init_db():
             conn.execute("ALTER TABLE messages ADD COLUMN reply_to INTEGER")
         if "worker" not in mcols:
             conn.execute("ALTER TABLE messages ADD COLUMN worker TEXT")
+        if "author_name" not in mcols:
+            conn.execute("ALTER TABLE messages ADD COLUMN author_name TEXT")
         if "focus_case_id" not in mcols:
             conn.execute("ALTER TABLE messages ADD COLUMN focus_case_id INTEGER")
         # A change to the register that a reply proposes (JSON, see chat_actions.py); NULL when
@@ -174,12 +325,12 @@ def init_db():
 
 
 def add_message(case_id, role, content="", status="ok", error=None, reply_to=None, worker=None,
-                focus_case_id=None):
+                focus_case_id=None, author_name=None):
     with db() as conn:
         cur = conn.execute(
-            "INSERT INTO messages (case_id, role, content, status, error, reply_to, worker, focus_case_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (case_id, role, content, status, error, reply_to, worker, focus_case_id),
+            "INSERT INTO messages (case_id, role, content, status, error, reply_to, worker, focus_case_id, author_name) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (case_id, role, content, status, error, reply_to, worker, focus_case_id, author_name),
         )
         return cur.lastrowid
 
@@ -261,7 +412,8 @@ def chat_attachment_rows(case_id):
             "WHERE m.case_id=? ORDER BY a.id", (case_id,))]
 
 
-def create_chat_turn(case_id, content, worker, focus_case_id, request_id=None, fingerprint=None):
+def create_chat_turn(case_id, content, worker, focus_case_id, request_id=None, fingerprint=None,
+                     author_name=None):
     """Atomically record a turn; transport retries with the same id reuse the original turn."""
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -276,9 +428,9 @@ def create_chat_turn(case_id, content, worker, focus_case_id, request_id=None, f
                                      (existing["id"],)).fetchone()
                 return existing["id"], reply["id"], False
         user_id = conn.execute(
-            "INSERT INTO messages (case_id,role,content,status,worker,focus_case_id,request_id,request_fingerprint) "
-            "VALUES (?,'user',?,'ok',?,?,?,?)",
-            (case_id, content, worker, focus_case_id, request_id, fingerprint)).lastrowid
+            "INSERT INTO messages (case_id,role,content,status,worker,focus_case_id,author_name,request_id,request_fingerprint) "
+            "VALUES (?,'user',?,'ok',?,?,?,?,?)",
+            (case_id, content, worker, focus_case_id, author_name, request_id, fingerprint)).lastrowid
         reply_id = conn.execute(
             "INSERT INTO messages (case_id,role,content,status,reply_to,worker) VALUES (?,'assistant','','pending',?,?)",
             (case_id, user_id, worker)).lastrowid

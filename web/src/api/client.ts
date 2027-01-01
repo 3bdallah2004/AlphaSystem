@@ -49,6 +49,7 @@ export type ChatMessage = {
   id: number;
   case_id: number;
   role: "user" | "assistant";
+  author_name?: string | null;
   content: string;
   status: "ok" | "pending" | "failed";
   error: string | null;
@@ -58,6 +59,24 @@ export type ChatMessage = {
 };
 export type CaseListResponse = { cases: CaseSummary[]; stats: Record<string, unknown>; count: number };
 export type APIError = { error?: { code?: string; message?: string } };
+export type AuthUser = {
+  id: number;
+  provider: "facebook" | "google" | "password";
+  name: string | null;
+  display_name: string | null;
+  email: string | null;
+  picture: string | null;
+  role: "user" | "admin";
+};
+
+export type AuthProviders = { google: boolean; facebook: boolean; signup?: boolean };
+export type PasswordIssued = { user: AuthUser; recovery_code: string };
+
+const postJson = (body: unknown): RequestInit => ({
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
 
 async function request<T>(path: string, language: string, init?: RequestInit): Promise<T> {
   const separator = path.includes("?") ? "&" : "?";
@@ -80,6 +99,35 @@ function normalizeCaseDetail(detail: CaseDetail): CaseDetail {
 }
 
 export const api = {
+  authProviders: async () => {
+    const response = await fetch("/api/auth/providers");
+    if (!response.ok) throw new Error("Unable to load sign-in options.");
+    return await response.json() as AuthProviders;
+  },
+  authMe: async (language: string) => {
+    const response = await fetch(`/api/auth/me?lang=${language}`);
+    if (response.status === 401) return null;
+    if (!response.ok) throw new Error("Unable to verify login.");
+    return await response.json() as AuthUser;
+  },
+  passwordLogin: (username: string, password: string, language: string) =>
+    request<AuthUser>("/api/auth/password/login", language, postJson({ username, password })),
+  passwordSignup: (username: string, password: string, language: string) =>
+    request<PasswordIssued>("/api/auth/password/signup", language, postJson({ username, password })),
+  passwordRecover: (username: string, recovery_code: string, new_password: string, language: string) =>
+    request<PasswordIssued>("/api/auth/password/recover", language, postJson({ username, recovery_code, new_password })),
+  passwordChange: (current_password: string, new_password: string, language: string) =>
+    request<PasswordIssued>("/api/auth/password/change", language, postJson({ current_password, new_password })),
+  updateAuthProfile: (displayName: string, language: string) =>
+    request<AuthUser>("/api/auth/me", language, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ display_name: displayName }),
+    }),
+  logout: async () => {
+    const response = await fetch("/api/auth/logout", { method: "POST" });
+    if (!response.ok) throw new Error("Unable to sign out.");
+  },
   cases: (query: URLSearchParams, language: string) =>
     request<CaseListResponse>(`/api/cases?${query.toString()}`, language),
   case: async (id: string | number, language: string) =>

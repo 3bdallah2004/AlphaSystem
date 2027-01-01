@@ -139,6 +139,15 @@ def test_ask_stores_question_and_starts_reply(database, monkeypatch):
     assert database.get_message(reply_id)["reply_to"] == msg_id
 
 
+def test_ask_persists_the_investigator_name(database, monkeypatch):
+    monkeypatch.setattr(chat, "send_to_n8n", lambda payload, lang: (True, "reply"))
+    message_id, reply_id, _, _ = chat.ask("Question", "en", investigator_name="Chosen name")
+
+    assert _wait(lambda: database.get_message(reply_id)["status"] == "ok")
+    assert database.get_message(message_id)["author_name"] == "Chosen name"
+    assert chat.messages()[0]["author_name"] == "Chosen name"
+
+
 def test_ask_sends_the_open_case(database, case, monkeypatch):
     captured = {}
 

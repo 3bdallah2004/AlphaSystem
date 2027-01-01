@@ -4,9 +4,9 @@ import analysis
 from api.main import app
 
 
-def test_create_get_and_patch_case(database, monkeypatch):
+def test_create_get_and_patch_case(database, auth_cookie, monkeypatch):
     monkeypatch.setattr(analysis, "locate_missing", lambda *_args: False)
-    with TestClient(app, cookies={"alpha_workspace": "a" * 64}) as client:
+    with TestClient(app, cookies=auth_cookie) as client:
         created = client.post("/api/cases", json={"case_text": "بلاغ تجريبي يتجاوز الحد الأدنى للطول."})
         assert created.status_code == 201
         case = created.json()
@@ -25,27 +25,27 @@ def test_create_get_and_patch_case(database, monkeypatch):
         assert updated.json()["duplicate_case_number"] is False
 
 
-def test_case_creation_rejects_short_and_whitespace_only_text(database):
-    with TestClient(app, cookies={"alpha_workspace": "a" * 64}) as client:
+def test_case_creation_rejects_short_and_whitespace_only_text(database, auth_cookie):
+    with TestClient(app, cookies=auth_cookie) as client:
         for text in ("قصير", " " * 25):
             response = client.post("/api/cases", json={"case_text": text})
             assert response.status_code == 422
             assert response.json()["error"]["code"] == "invalid_request"
 
 
-def test_patch_rejects_fields_outside_public_allowlist(database, case):
-    with TestClient(app, cookies={"alpha_workspace": "a" * 64}) as client:
+def test_patch_rejects_fields_outside_public_allowlist(database, case, auth_cookie):
+    with TestClient(app, cookies=auth_cookie) as client:
         response = client.patch(f"/api/cases/{case}", json={"worker": "api"})
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "invalid_request"
 
 
-def test_list_cases_includes_stats_attachments_and_starts_location_lookup(database, case, monkeypatch):
+def test_list_cases_includes_stats_attachments_and_starts_location_lookup(database, case, auth_cookie, monkeypatch):
     database.add_attachment(case, "note.txt", f"{case}/note.txt", "text/plain", 12, "text")
     database.update_case(case, location="رام الله")
     calls = []
     monkeypatch.setattr(analysis, "locate_missing", lambda ids, lang: calls.append((ids, lang)))
-    with TestClient(app, cookies={"alpha_workspace": "a" * 64}) as client:
+    with TestClient(app, cookies=auth_cookie) as client:
         response = client.get("/api/cases?q=تجريبية&lang=en")
     assert response.status_code == 200
     body = response.json()
@@ -58,43 +58,43 @@ def test_list_cases_includes_stats_attachments_and_starts_location_lookup(databa
     assert calls == [([case], "en")]
 
 
-def test_suggest_case_details_does_not_wait_for_geocoding(database, case, monkeypatch):
+def test_suggest_case_details_does_not_wait_for_geocoding(database, case, auth_cookie, monkeypatch):
     suggestion = {"case_name": "Suggested title", "location": "Ramallah"}
     monkeypatch.setattr(analysis, "suggest_details", lambda *_args: suggestion)
     monkeypatch.setattr(
         "api.routes.cases.geocode.find",
         lambda *_args: (_ for _ in ()).throw(AssertionError("suggest must not geocode synchronously")),
     )
-    with TestClient(app, cookies={"alpha_workspace": "a" * 64}) as client:
+    with TestClient(app, cookies=auth_cookie) as client:
         response = client.post(f"/api/cases/{case}/suggest")
     assert response.status_code == 200
     assert response.json() == suggestion
 
 
-def test_case_detail_and_patch_return_localized_not_found(database):
-    with TestClient(app, cookies={"alpha_workspace": "a" * 64}) as client:
+def test_case_detail_and_patch_return_localized_not_found(database, auth_cookie):
+    with TestClient(app, cookies=auth_cookie) as client:
         response = client.get("/api/cases/999?lang=en")
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "case_not_found"
     assert "not found" in response.json()["error"]["message"]
 
 
-def test_anonymous_workspaces_cannot_read_each_others_cases(database, monkeypatch):
+def test_authenticated_workspaces_cannot_read_each_others_cases(database, auth_cookie, auth_cookie_factory, monkeypatch):
     import analysis
 
     monkeypatch.setattr(analysis, "locate_missing", lambda *_args: False)
-    with TestClient(app) as owner, TestClient(app) as another_visitor:
+    with TestClient(app, cookies=auth_cookie) as owner, TestClient(app, cookies=auth_cookie_factory()) as another_user:
         created = owner.post("/api/cases", json={"case_text": "بلاغ خاص بمساحة المستخدم الأولى."})
         assert created.status_code == 201
         case_id = created.json()["id"]
 
         listing = owner.get("/api/cases")
         assert listing.json()["count"] == 1
-        assert another_visitor.get("/api/cases").json()["count"] == 0
-        assert another_visitor.get(f"/api/cases/{case_id}").status_code == 404
+        assert another_user.get("/api/cases").json()["count"] == 0
+        assert another_user.get(f"/api/cases/{case_id}").status_code == 404
 
 
-def test_legacy_shared_cases_are_not_exposed_to_anonymous_visitors(database):
+def test_legacy_shared_cases_are_not_exposed_without_authentication(database):
     import db
 
     with db.workspace(None):
@@ -102,18 +102,17 @@ def test_legacy_shared_cases_are_not_exposed_to_anonymous_visitors(database):
         legacy_case = db.create_draft("بلاغ محفوظ قبل تفعيل مساحات المجرّبين.")
 
     with TestClient(app) as visitor:
-        assert visitor.get("/api/cases").json()["count"] == 0
-        assert visitor.get(f"/api/cases/{legacy_case}").status_code == 404
+        assert visitor.get("/api/cases").status_code == 401
+        assert visitor.get(f"/api/cases/{legacy_case}").status_code == 401
 
     with db.workspace(None):
         assert db.get_case(legacy_case) is not None
 
 
-def test_workspace_cookie_is_http_only_and_private_responses_are_not_cached():
-    with TestClient(app) as client:
+def test_authenticated_responses_are_private_and_not_cached(database, auth_cookie):
+    with TestClient(app, cookies=auth_cookie) as client:
         response = client.get("/api/cases")
 
-    cookie = response.headers["set-cookie"].lower()
-    assert "httponly" in cookie
-    assert "samesite=lax" in cookie
+    assert response.status_code == 200
     assert response.headers["cache-control"] == "private, no-store"
+    assert "set-cookie" not in response.headers

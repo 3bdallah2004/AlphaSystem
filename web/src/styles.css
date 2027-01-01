@@ -28,6 +28,31 @@ textarea:focus-visible, summary:focus-visible { outline: 2px solid var(--color-b
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
 
 .app { min-height: 100vh; }
+.login-page { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--color-ground); }
+.login-card { width: min(420px, 100%); display: grid; gap: 16px; text-align: center; padding: 36px; border: 1px solid var(--color-rule); border-radius: 20px; background: var(--color-panel); box-shadow: var(--shadow-dialog); }
+.login-card h1 { margin: 0; }
+.login-card p { margin: 0; color: var(--color-muted); }
+.login-brand { width: 56px; height: 54px; margin: 0 auto; }
+.facebook-login { text-decoration: none; }
+.google-login { text-decoration: none; color: #202124; background: #fff; border: 1px solid #dadce0; }
+.google-login:hover { background: #f8f9fa; border-color: #aeb0b5; }
+.provider-disabled { opacity: .55; cursor: not-allowed; pointer-events: none; }
+.login-provider-status { font-size: 13px; }
+.password-login { display: grid; gap: 14px; text-align: start; }
+.password-login .login-error { text-align: center; font-size: 13px; }
+.password-login .field small { font-size: 11px; }
+.password-input { position: relative; display: block; }
+.password-input input { padding-inline-end: 62px; }
+.password-input button { position: absolute; inset-block: 0; inset-inline-end: 0; padding: 0 12px; border: 0; background: none; color: var(--color-blue-text); font: inherit; cursor: pointer; }
+.login-links { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; }
+.link-button { padding: 4px 0; border: 0; background: none; color: var(--color-blue-text); font: inherit; font-size: 13px; text-align: start; cursor: pointer; }
+.link-button:hover { text-decoration: underline; }
+.recovery-code { display: grid; gap: 12px; text-align: center; }
+.recovery-code p { margin: 0; color: var(--color-muted); font-size: 13px; }
+.recovery-code code { padding: 14px 8px; border: 1px dashed var(--border-upload); border-radius: 12px; background: var(--surface-input); color: var(--color-ink); font-size: 15px; font-weight: 700; direction: ltr; user-select: all; }
+.login-divider { display: flex; align-items: center; gap: 12px; font-size: 13px; }
+.login-divider::before, .login-divider::after { content: ""; flex: 1; border-top: var(--line); }
+.login-error { color: var(--color-error) !important; }
 .topbar {
  position: sticky; z-index: 20; top: 0; height: 72px; display: flex; align-items: center;
  gap: clamp(18px, 3vw, 44px); padding: 0 max(28px, calc((100vw - 1500px) / 2)); background: var(--surface-bar);
@@ -45,6 +70,35 @@ textarea:focus-visible, summary:focus-visible { outline: 2px solid var(--color-b
 .brand small { display: block; margin-top: 4px; color: var(--color-muted); font-size: 12px; }
 .top-actions { margin-inline-start: auto; display: flex; align-items: center; gap: 14px; }
 .mobile-menu-button { display: inline-grid; }
+.account-menu { position: relative; flex: none; }
+.account-trigger {
+  min-height: 38px; max-width: 220px; display: flex; align-items: center; gap: 8px; padding: 4px 9px;
+  border: var(--line); border-radius: 11px; background: var(--color-panel); color: var(--color-ink-2); cursor: pointer;
+}
+.account-avatar {
+  width: 28px; height: 28px; flex: none; display: grid; place-items: center; border-radius: 50%;
+  background: var(--surface-badge); color: var(--color-blue-text); font-size: 13px; font-weight: 700;
+}
+.account-trigger-name { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.account-panel {
+  position: absolute; z-index: 55; top: calc(100% + 9px); right: 0; width: min(340px, calc(100vw - 24px));
+  display: grid; gap: 13px; padding: 17px; border: var(--line); border-radius: var(--radius-panel);
+  background: var(--color-panel); box-shadow: var(--shadow-dialog); color: var(--color-ink);
+}
+.account-panel { max-height: calc(100dvh - 84px); overflow-y: auto; }
+.account-panel h2 { margin: 0; font-size: 17px; }
+.account-details { display: grid; gap: 9px; padding-bottom: 12px; border-bottom: var(--line); }
+.account-details div { min-width: 0; display: grid; gap: 2px; }
+.account-details span { color: var(--color-muted); font-size: 11px; }
+.account-details strong { overflow-wrap: anywhere; color: var(--color-ink-2); font-size: 13px; font-weight: 600; }
+.account-form { display: grid; gap: 8px; }
+.account-form label { color: var(--color-ink-2); font-size: 12px; font-weight: 600; }
+.account-form input {
+  width: 100%; min-height: 42px; padding: 0 11px; border: var(--line); border-radius: var(--radius-field);
+  background: var(--surface-input); color: var(--color-ink);
+}
+.account-success { margin: 0; color: var(--color-ok); font-size: 12px; }
+.account-signout { width: 100%; }
 .service-status { display: inline-flex; gap: 9px; align-items: center; max-width: 250px; padding: 8px 11px; border-radius: 999px; color: var(--color-ink-2); font-size: 13px; }
 .service-status span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .service-status i { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--color-ok); box-shadow: 0 0 12px currentColor; }
@@ -596,6 +650,9 @@ textarea:focus-visible, summary:focus-visible { outline: 2px solid var(--color-b
   .brand small, .service-status { display: none; }
   .brand strong { font-size: 19px; }
   .top-actions { gap: 5px; }
+  .account-trigger { width: 38px; justify-content: center; padding: 4px; }
+  .account-trigger-name, .account-trigger > svg { display: none; }
+  .account-panel { width: min(320px, calc(100vw - 24px)); }
   .topbar-about { height: 82px; gap: 9px; }
   .topbar-about .top-actions { gap: 4px; }
   .topbar-about .brand-mark { width: 40px; height: 38px; }

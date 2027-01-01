@@ -50,7 +50,9 @@ import {
   useParams,
   useSearchParams,
 } from "react-router-dom";
-import { api, Attachment, CaseDetail, CaseSummary, ChatAction, ChatMessage, GeoPoint } from "./api/client";
+import { api, Attachment, AuthProviders, AuthUser, CaseDetail, CaseSummary, ChatAction, ChatMessage, GeoPoint } from "./api/client";
+import { ChangePassword, PasswordSignIn } from "./PasswordAuth";
+import type { PasswordStep } from "./PasswordAuth";
 import { Language, translate } from "./i18n";
 import ThemeSwitcher from "./components/ThemeSwitcher";
 import { readStoredValue, writeStoredValue } from "./storage";
@@ -88,7 +90,7 @@ function useLocale(): Locale {
   return locale;
 }
 
-function LocaleProvider({ children }: { children: ReactNode }) {
+export function LocaleProvider({ children }: { children: ReactNode }) {
   const [params, setParams] = useSearchParams();
   const stored = readStoredValue("alpha-language");
   const lang = (params.get("lang") === "en" || params.get("lang") === "ar"
@@ -122,26 +124,71 @@ function LocaleProvider({ children }: { children: ReactNode }) {
   return <LocaleContext.Provider value={value}>{children}</LocaleContext.Provider>;
 }
 
-function localizedPath(path: string, search: string, lang: Language) {
-  const [pathname, routeQuery = ""] = path.split("?", 2);
-  const params = new URLSearchParams(search);
-  params.delete("step");
-  params.delete("flow");
-  params.delete("suggest_failed");
-  new URLSearchParams(routeQuery).forEach((value, key) => params.set(key, value));
-  params.set("lang", lang);
-  return `${pathname}?${params.toString()}`;
+type AuthContextValue = { user: AuthUser; updateUser: (user: AuthUser) => void };
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+function useAuth(): AuthContextValue | null {
+  return useContext(AuthContext);
 }
 
-function App() {
+function AuthGate() {
+  const { lang } = useLocale();
+  const testUser: AuthUser = {
+    id: 1,
+    provider: "google",
+    name: "Test user",
+    display_name: null,
+    email: "test@example.com",
+    picture: null,
+    role: "user",
+  };
+  const [user, setUser] = useState<AuthUser | null | undefined>(
+    import.meta.env.MODE === "test" ? testUser : undefined,
+  );
+  const [authError, setAuthError] = useState(false);
+  const [authAttempt, setAuthAttempt] = useState(0);
+
+  useEffect(() => {
+    if (import.meta.env.MODE === "test") return;
+    let active = true;
+    setAuthError(false);
+    api.authMe(lang).then((value) => {
+      if (active) setUser(value);
+    }).catch(() => {
+      if (active) setAuthError(true);
+    });
+    return () => { active = false; };
+  }, [authAttempt, lang]);
+
+  if (user === undefined) {
+    return (
+      <main className="login-page">
+        <section className="login-card">
+          {authError
+            ? <>
+                <p className="login-error" role="alert">
+                  {lang === "ar" ? "تعذر التحقق من تسجيل الدخول. تحقق من الاتصال وحاول مجددًا." : "Unable to verify your sign-in. Check your connection and try again."}
+                </p>
+                <button className="button button-primary" onClick={() => setAuthAttempt((attempt) => attempt + 1)}>
+                  {lang === "ar" ? "إعادة المحاولة" : "Retry"}
+                </button>
+              </>
+            : <p>{lang === "ar" ? "جاري التحقق..." : "Checking..."}</p>}
+        </section>
+      </main>
+    );
+  }
+  if (!user) return <LoginPage onSignedIn={setUser} />;
+
   return (
-    <LocaleProvider>
+    <AuthContext.Provider value={{ user, updateUser: setUser }}>
       <LocaleContext.Consumer>
         {(locale) => (
           <AppErrorBoundary lang={locale?.lang ?? "ar"}>
             <Routes>
               <Route element={<AppShell />}>
                 <Route index element={<Navigate to="/cases" replace />} />
+                <Route path="/login" element={<Navigate to="/cases" replace />} />
                 <Route path="/cases" element={<RegisterPage />} />
                 <Route path="/cases/map" element={<MapPage />} />
                 <Route path="/cases/chart" element={<CaseChartPage />} />
@@ -158,6 +205,96 @@ function App() {
           </AppErrorBoundary>
         )}
       </LocaleContext.Consumer>
+    </AuthContext.Provider>
+  );
+}
+
+export function LoginPage({ onSignedIn }: { onSignedIn: (user: AuthUser) => void }) {
+  const { lang, toggle } = useLocale();
+  const [step, setStep] = useState<PasswordStep>("login");
+  const [providers, setProviders] = useState<AuthProviders | null>(null);
+  const [providersError, setProvidersError] = useState(false);
+  useEffect(() => {
+    let active = true;
+    api.authProviders().then((value) => {
+      if (active) setProviders(value);
+    }).catch(() => {
+      if (active) setProvidersError(true);
+    });
+    return () => { active = false; };
+  }, []);
+  const error = new URLSearchParams(window.location.search).get("error");
+  const arabic = lang === "ar";
+  const errorText = error
+    ? (error === "google_not_configured"
+      ? (arabic ? "تسجيل Google غير مفعّل بعد؛ يلزم إعداد OAuth في Google Cloud." : "Google login is not configured yet. OAuth settings are required.")
+      : error === "facebook_not_configured"
+        ? (arabic ? "تسجيل Facebook غير مفعّل بعد؛ يلزم إعداد App في Meta." : "Facebook login is not configured yet. Meta app settings are required.")
+      : error === "not_allowed"
+        ? (arabic ? "هذا الحساب غير مصرّح له بالدخول. تواصل مع مسؤول النظام." : "This account is not allowed to sign in. Contact the administrator.")
+      : error.startsWith("google")
+        ? (arabic ? "تعذر تسجيل الدخول عبر Google. حاول مرة أخرى." : "Google login failed. Please try again.")
+      : error.startsWith("facebook")
+        ? (arabic ? "تعذر تسجيل الدخول عبر Facebook. حاول مرة أخرى." : "Facebook login failed. Please try again.")
+        : (arabic ? "تعذر تسجيل الدخول. حاول مرة أخرى." : "Login failed. Please try again."))
+    : "";
+  return (
+    <main className="login-page" dir={arabic ? "rtl" : "ltr"}>
+      <section className="login-card" aria-labelledby="login-title">
+        <svg className="brand-mark login-brand" aria-hidden="true" viewBox="0 0 100 96">
+          <path d="M50 2 58 17 21 90H3L10 76Z" fill="#3aa6ff" />
+          <path d="m50 2 47 90H72L38 40Z" fill="#1e7bff" />
+        </svg>
+        {step === "login" && errorText && <p className="login-error" role="alert">{errorText}</p>}
+        {providersError && <p className="login-error" role="alert">
+          {arabic ? "تعذر تحميل خيارات تسجيل الدخول. أعد تحميل الصفحة." : "Unable to load sign-in options. Please reload the page."}
+        </p>}
+        <PasswordSignIn lang={lang} step={step} onStep={setStep} signup={Boolean(providers?.signup)} onSignedIn={onSignedIn} />
+        {step === "login" && <>
+          <p className="login-divider">{arabic ? "أو" : "or"}</p>
+          <a className={`button google-login${providers?.google ? "" : " provider-disabled"}`}
+            href={providers?.google ? "/api/auth/google/login" : undefined}
+            aria-disabled={!providers?.google}>
+            {arabic ? "المتابعة باستخدام Google" : "Continue with Google"}
+          </a>
+          {providers && !providers.google && <p className="login-provider-status">
+            {arabic ? "تسجيل الدخول عبر Google غير مفعّل على الخادم." : "Google sign-in is not configured on the server."}
+          </p>}
+          <a className={`button button-primary facebook-login${providers?.facebook ? "" : " provider-disabled"}`}
+            href={providers?.facebook ? "/api/auth/facebook/login" : undefined}
+            aria-disabled={!providers?.facebook}>
+            {arabic ? "المتابعة باستخدام Facebook" : "Continue with Facebook"}
+          </a>
+          {providers && !providers.facebook && <p className="login-provider-status">
+            {arabic ? "تسجيل الدخول عبر Facebook غير مفعّل على الخادم." : "Facebook sign-in is not configured on the server."}
+          </p>}
+          {!providers && !providersError && <p className="login-provider-status">
+            {arabic ? "جاري تحميل خيارات تسجيل الدخول..." : "Loading sign-in options..."}
+          </p>}
+        </>}
+        <button className="button button-secondary" onClick={toggle}>
+          {arabic ? "English" : "العربية"}
+        </button>
+      </section>
+    </main>
+  );
+}
+
+function localizedPath(path: string, search: string, lang: Language) {
+  const [pathname, routeQuery = ""] = path.split("?", 2);
+  const params = new URLSearchParams(search);
+  params.delete("step");
+  params.delete("flow");
+  params.delete("suggest_failed");
+  new URLSearchParams(routeQuery).forEach((value, key) => params.set(key, value));
+  params.set("lang", lang);
+  return `${pathname}?${params.toString()}`;
+}
+
+function App() {
+  return (
+    <LocaleProvider>
+      <AuthGate />
     </LocaleProvider>
   );
 }
@@ -258,6 +395,7 @@ function AppShell() {
             <button className={lang === "en" ? "active" : ""} aria-pressed={lang === "en"}
               onClick={() => lang !== "en" && toggle()}>English</button>
           </div>
+          <AccountMenu />
           {!isAbout && <button className="icon-button mobile-menu-button" aria-label={t("menu")} aria-expanded={menuOpen}
             onClick={openMenu}><Icon path={mdiMenu} size={1} /></button>
           }
@@ -282,6 +420,103 @@ function AppShell() {
           </button>
         </section>
       </div>}
+    </div>
+  );
+}
+
+function AccountMenu() {
+  const { lang, t } = useLocale();
+  const auth = useAuth();
+  const [open, setOpen] = useState(false);
+  const [displayName, setDisplayName] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [profileError, setProfileError] = useState("");
+  const [logoutError, setLogoutError] = useState(false);
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const user = auth?.user;
+    setDisplayName(user?.display_name || user?.name || "");
+  }, [auth?.user.display_name, auth?.user.name]);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    const closeOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !panelRef.current?.contains(event.target)) setOpen(false);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    document.addEventListener("pointerdown", closeOutside);
+    return () => {
+      window.removeEventListener("keydown", closeOnEscape);
+      document.removeEventListener("pointerdown", closeOutside);
+    };
+  }, [open]);
+
+  if (!auth) return null;
+  const { user } = auth;
+  const name = user.display_name || user.name || t("investigator");
+  const provider = t(user.provider === "google" ? "googleProvider"
+    : user.provider === "facebook" ? "facebookProvider" : "passwordProvider");
+
+  const saveProfile = async (event: FormEvent) => {
+    event.preventDefault();
+    setSaving(true);
+    setSaved(false);
+    setProfileError("");
+    try {
+      const updated = await api.updateAuthProfile(displayName.trim(), lang);
+      auth.updateUser(updated);
+      setDisplayName(updated.display_name || updated.name || "");
+      setSaved(true);
+    } catch (error) {
+      setProfileError(error instanceof Error ? error.message : t("profileSaveError"));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const signOut = async () => {
+    setLogoutError(false);
+    try {
+      await api.logout();
+      window.location.assign(`/login?lang=${lang}`);
+    } catch {
+      setLogoutError(true);
+    }
+  };
+
+  return (
+    <div className="account-menu" ref={panelRef} dir={lang}>
+      <button className="account-trigger" aria-label={`${t("account")}: ${name}`}
+        aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen((value) => !value)}>
+        <span className="account-avatar" aria-hidden="true">{Array.from(name)[0] || "?"}</span>
+        <span className="account-trigger-name">{name}</span>
+        <Icon path={mdiChevronDown} size={0.7} />
+      </button>
+      {open && <section className="account-panel" role="dialog" aria-label={t("accountDetails")}>
+        <h2>{t("accountDetails")}</h2>
+        <div className="account-details">
+          <div><span>{t("email")}</span><strong>{user.email || t("notProvided")}</strong></div>
+          <div><span>{t("signInMethod")}</span><strong>{provider}</strong></div>
+        </div>
+        <form className="account-form" onSubmit={saveProfile}>
+          <label htmlFor="account-display-name">{t("displayName")}</label>
+          <input id="account-display-name" value={displayName} maxLength={80} required
+            onChange={(event) => { setDisplayName(event.target.value); setSaved(false); setProfileError(""); }} />
+          <button className="button button-primary" type="submit" disabled={saving}>
+            {saving ? t("saving") : t("saveProfile")}
+          </button>
+          {saved && <p className="account-success" role="status">{t("profileSaved")}</p>}
+          {profileError && <p className="login-error" role="alert">{profileError}</p>}
+        </form>
+        {user.provider === "password" && <ChangePassword lang={lang} username={user.name ?? ""} />}
+        {logoutError && <p className="login-error" role="alert">{t("logoutFailed")}</p>}
+        <button className="button button-secondary account-signout" onClick={signOut}>{lang === "ar" ? "تسجيل الخروج" : "Sign out"}</button>
+      </section>}
     </div>
   );
 }
@@ -981,6 +1216,7 @@ function useOpenCaseId(): number | null {
 
 function ChatWidget() {
   const { lang, t } = useLocale();
+  const auth = useAuth();
   const location = useLocation();
   const client = useQueryClient();
   const openCaseId = useOpenCaseId();
@@ -1033,6 +1269,7 @@ function ChatWidget() {
       const previous = client.getQueryData<ChatMessage[]>(messageKey);
       const optimistic: ChatMessage = {
         id: -Date.now(), case_id: 0, role: "user", content: text, status: "ok",
+        author_name: auth?.user.display_name || auth?.user.name || null,
         error: null, reply_to: null, attachments: [],
       };
       client.setQueryData<ChatMessage[]>(messageKey, (current) => [...(current ?? []), optimistic]);
@@ -1174,11 +1411,13 @@ type MessageBubbleProps = {
 };
 
 function MessageBubble({ message, onRetry, onDecide, deciding, decideError }: MessageBubbleProps) {
-  const { lang, t } = useLocale();
+  const { t } = useLocale();
+  const auth = useAuth();
   const mine = message.role === "user";
+  const investigatorName = message.author_name || auth?.user.display_name || auth?.user.name || t("investigator");
   return (
     <article className={`message-row ${mine ? "message-mine" : "message-theirs"}`}>
-      <div className="message-meta">{mine ? (lang === "ar" ? "أنت" : "You") : "Alpha"} <time>{message.status}</time></div>
+      <div className="message-meta">{mine ? investigatorName : "Alpha"} <time>{message.status}</time></div>
       {(message.status !== "ok" || message.content || !message.action) && <div className="message-bubble">
         {message.status === "pending" ? <span className="typing"><i /><i /><i /></span> : message.content}
         {message.status === "failed" && <div className="message-error">{message.error}</div>}
