@@ -276,10 +276,10 @@ def test_questions_naming_a_case_get_its_full_details(database, case):
 
 
 # ── API ──────────────────────────────────────────────────────────────────────
-def test_confirm_endpoint_creates_the_case_and_lists_it(database):
+def test_confirm_endpoint_creates_the_case_and_lists_it(database, auth_cookie):
     reply = _reply(database, chat_actions.propose({"action": "create_case", "fields": {
         "case_text": REPORT, "case_name": "سرقة سيارة"}}, "en"))
-    with TestClient(app, cookies={"alpha_workspace": "a" * 64}) as client:
+    with TestClient(app, cookies=auth_cookie) as client:
         response = client.post(f"/api/messages/{reply}/action/confirm?lang=en")
         again = client.post(f"/api/messages/{reply}/action/confirm?lang=en")
         cases = client.get("/api/cases").json()["cases"]
@@ -290,18 +290,18 @@ def test_confirm_endpoint_creates_the_case_and_lists_it(database):
     assert messages[-1]["action"]["case_id"] == cases[0]["id"]
 
 
-def test_cancel_endpoint(database, case):
+def test_cancel_endpoint(database, case, auth_cookie):
     reply = _reply(database, chat_actions.propose({
         "action": "update_case", "case": "ALP-2026-001", "fields": {"severity": "low"}}, "en"))
-    with TestClient(app, cookies={"alpha_workspace": "a" * 64}) as client:
+    with TestClient(app, cookies=auth_cookie) as client:
         response = client.post(f"/api/messages/{reply}/action/cancel")
     assert response.status_code == 200 and response.json()["status"] == "cancelled"
     assert database.get_case(case)["severity"] is None
 
 
-def test_action_endpoints_need_a_message_with_an_action(database):
+def test_action_endpoints_need_a_message_with_an_action(database, auth_cookie):
     plain = database.add_message(chat.GLOBAL_CHAT, "assistant", "just text")
-    with TestClient(app, cookies={"alpha_workspace": "a" * 64}) as client:
+    with TestClient(app, cookies=auth_cookie) as client:
         missing = client.post("/api/messages/999/action/confirm")
         none = client.post(f"/api/messages/{plain}/action/cancel")
     assert missing.status_code == 404

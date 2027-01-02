@@ -230,7 +230,7 @@ def _write_reply(reply_id, lang):
         db.update_message(reply_id, status="failed", error=result)
 
 
-def ask(question, lang, uploaded=None, focus_case_id=None, request_id=None):
+def ask(question, lang, uploaded=None, focus_case_id=None, request_id=None, investigator_name=None):
     """Record the question, its files, and start writing the reply on a background thread.
 
     focus_case_id is the case the investigator had open when asking; the reply gets its full
@@ -240,7 +240,8 @@ def ask(question, lang, uploaded=None, focus_case_id=None, request_id=None):
         [(item.name, hashlib.sha256(item.getvalue()).hexdigest()) for item in (uploaded or [])]],
         ensure_ascii=False).encode()).hexdigest()
     message_id, reply_id, created = db.create_chat_turn(
-        GLOBAL_CHAT, question, ALPHA_WORKER, focus_case_id, request_id, fingerprint)
+        GLOBAL_CHAT, question, ALPHA_WORKER, focus_case_id, request_id, fingerprint,
+        author_name=investigator_name)
     if not created:
         return message_id, reply_id, len(db.list_message_attachments(message_id)), []
     saved, errors = 0, []

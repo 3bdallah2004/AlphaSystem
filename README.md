@@ -21,11 +21,10 @@ n8n -> PostgreSQL
 - **n8n:** Runs the workflow in `n8n/workflows/alpha-analysis.json`. The workflow is imported and published automatically at startup.
 - **PostgreSQL:** Stores n8n workflows and execution data.
 - **SQLite:** Stores investigation cases, messages, reports, and attachment metadata.
-- **Privacy:** Each browser gets an anonymous, private workspace. Its session cookie is
-  HttpOnly; cases, chat, and uploaded files are stored separately from other workspaces.
-  Clearing the cookie or browser data creates a new workspace, and the previous one cannot
-  be recovered through the app. Existing shared database contents are preserved on disk
-  but are not shown in anonymous workspaces.
+- **Privacy:** Google and Facebook identities each get a private workspace. The session
+  cookie is HttpOnly; cases, chat, and uploaded files are isolated between accounts.
+  Signing in again with the same provider identity returns to the same workspace. Google
+  and Facebook identities are not automatically linked, even if they use the same email.
 
 ## Requirements
 
@@ -68,6 +67,117 @@ docker compose down       # Stop containers and preserve data
 docker compose down -v    # WARNING: also delete case and n8n data volumes
 ```
 
+## Public deployment on a VPS
+
+The production Compose overlay adds Caddy in front of the existing web container. Caddy
+automatically obtains and renews an HTTPS certificate for your domain. The API, n8n, and
+PostgreSQL are not exposed directly to the internet.
+
+1. Point your domain's DNS `A` record to the VPS public IPv4 address. If using IPv6, configure
+   an `AAAA` record only when the VPS is reachable over IPv6.
+2. Install Docker Engine and the Docker Compose plugin on the VPS. Allow inbound TCP ports
+   `80` and `443` in the VPS firewall and hosting-provider firewall. UDP `443` is optional
+   (for HTTP/3).
+3. Clone this repository on the VPS, then create `.env` from `.env.example`.
+4. In `.env`, set `DOMAIN` to the DNS name and `ALPHA_PUBLIC_URL` to `https://` followed by
+   that domain (for example, `https://alpha.example.com`). Replace `POSTGRES_PASSWORD` with
+   a strong unique password, set `LLM_API_KEY`, and set `ALPHA_WEBHOOK_TOKEN` to a long random
+   secret. Keep `.env` private and do not commit it. For example, generate a token on the VPS
+   with `openssl rand -hex 32`.
+5. To enable social sign-in, set the Google and/or Facebook credentials as described in
+   [Google and Facebook sign-in](#google-and-facebook-sign-in) and register the matching
+   HTTPS callback URI with that provider.
+6. Start the production stack:
+
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build --wait
+   ```
+
+7. Open `https://your-domain.example`. Check service logs with:
+
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f caddy web api n8n
+   ```
+
+The named Docker volumes preserve app data, attachments, n8n data, PostgreSQL data, and TLS
+certificates across container rebuilds. Back them up regularly; do not use `docker compose
+down -v` on a live deployment. To deploy updates, pull the repository changes and rerun the
+production `up -d --build --wait` command.
+
+The n8n editor remains bound to the VPS itself, not exposed publicly. If you need to open it
+from your computer, create an SSH tunnel with
+`ssh -L 5678:127.0.0.1:5678 user@your-vps` and visit `http://localhost:5678`.
+
+### On a server that already runs Coolify (Hostinger)
+
+Coolify's Traefik proxy owns ports `80` and `443`, so use `docker-compose.hostinger.yml` instead
+of the Caddy overlay. It attaches the web container to the `coolify` network and lets Traefik
+route `DOMAIN` to it and obtain the certificate:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.hostinger.yml up -d --build --wait
+```
+
+## Google and Facebook sign-in
+
+Sign-in is enabled independently for each provider. If credentials are missing, that
+provider's button stays disabled and the login page explains that it is not configured.
+Create a web OAuth client/app and register the exact callback URL for your public origin:
+
+| Provider | Callback URI |
+|---|---|
+| Google | `https://your-domain.example/api/auth/google/callback` |
+| Facebook | `https://your-domain.example/api/auth/facebook/callback` |
+
+Set the matching client ID and secret in `.env`:
+
+```dotenv
+ALPHA_PUBLIC_URL=https://your-domain.example
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+FACEBOOK_APP_ID=
+FACEBOOK_APP_SECRET=
+```
+
+`ALPHA_PUBLIC_URL` is the public origin only (scheme and hostname, with no trailing slash).
+It is important behind the production HTTPS proxy so the OAuth redirect URI uses `https`.
+For local development, use `http://localhost:8601` and register its callback URI with the
+provider if local OAuth testing is allowed. Restart the API after changing credentials.
+
+### Username and password sign-in
+
+Set `ALPHA_SIGNUP_ENABLED=1` to let visitors create an account on the login page. Anyone who
+registers can use the AI features at your cost; set it back to `0` to close registration without
+affecting existing accounts.
+
+No email address is collected, so signing up shows a one-time recovery code. "Forgot password?"
+accepts it to set a new password. Changing the password (account menu) or recovering it signs out
+other devices and issues a new code. Passwords and codes are stored only as hashes.
+
+Accounts can also be managed on the server. `add` and `reset` print a generated password once:
+
+```bash
+docker compose exec api python app/accounts.py add <username>
+docker compose exec api python app/accounts.py reset <username>    # new password, signs the user out
+docker compose exec api python app/accounts.py remove <username>   # blocks sign-in, keeps the cases
+docker compose exec api python app/accounts.py list
+```
+
+Each account has its own private workspace, separate from any Google or Facebook sign-in.
+`ALPHA_ALLOWED_EMAILS` does not apply to these accounts. Repeated wrong passwords are blocked
+for 15 minutes.
+
+### Public access and workspace privacy
+
+Users must sign in with a configured Google or Facebook identity. Each identity has its own
+workspace; this is not a shared team workspace. Provider identities are not auto-linked by
+email, so signing in with Google and Facebook creates separate workspaces. Signing out or
+clearing browser cookies ends the local session but does not delete the account workspace.
+Anyone who can sign in to the configured provider app may use the AI-powered features, which
+can consume your provider quota and incur charges. Configure the OAuth app's audience and
+availability appropriately, and do not enter sensitive case data unless this access model is
+appropriate for your use.
+
 ## AI provider configuration
 
 The workflow supports any OpenAI-compatible Chat Completions API. Configure providers in `.env`, then restart the services with `docker compose up -d`.
@@ -93,7 +203,12 @@ For Ollama, `LLM_API_KEY` can contain any value; Ollama does not use it.
 | `LLM_PROVIDERS` and `LLM_<n>_URL` / `_KEY` / `_MODEL` / `_VISION_MODEL` | Configure multiple providers in priority order | — |
 | `BACKUP_LLM_BASE_URL` / `BACKUP_LLM_API_KEY` / `BACKUP_LLM_MODEL` | Configure a second provider using the legacy variable names | — |
 | `ALPHA_WEBHOOK_TOKEN` | Shared secret required by the app and n8n; startup scripts generate one if missing | Empty means no webhook authentication |
-| `ALPHA_COOKIE_SECURE` | Require HTTPS for the anonymous workspace cookie | `true` in Docker Compose; `false` for local development |
+| `ALPHA_COOKIE_SECURE` | Require HTTPS for session and OAuth state cookies | `true` in Docker Compose; `false` for local development |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Enable Google sign-in | Empty (disabled) |
+| `FACEBOOK_APP_ID` / `FACEBOOK_APP_SECRET` | Enable Facebook sign-in | Empty (disabled) |
+| `ALPHA_SIGNUP_ENABLED` | Let visitors create username and password accounts | `0` |
+| `ALPHA_ALLOWED_EMAILS` | Comma-separated emails allowed to sign in; removing one also ends its open sessions | Empty (anyone the provider app accepts) |
+| `ALPHA_PUBLIC_URL` | Public origin used to construct OAuth callback URLs | Request origin; set explicitly behind HTTPS proxies |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | n8n database credentials | `n8n` / required / `n8n` |
 | `TIMEZONE` | Time zone used by n8n | `UTC` |
 | `WEB_PORT` / `N8N_PORT` | Host ports for the website and n8n | `8601` / `5678` |

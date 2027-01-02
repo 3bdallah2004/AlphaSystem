@@ -1,11 +1,11 @@
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile, status
 
 import chat
 import chat_actions
 import db
-from api.deps import get_language
+from api.deps import authenticated_user, get_language
 from api.routes.common import fail, not_found, require_case
 from api.uploads import adapt_upload
 
@@ -18,9 +18,13 @@ def list_messages(lang=Depends(get_language)):
 
 
 @router.post("/chat/messages", status_code=status.HTTP_202_ACCEPTED)
-async def send_message(text: str = Form(""), case_id: Optional[int] = Form(None),
+async def send_message(request: Request, text: str = Form(""), case_id: Optional[int] = Form(None),
                        request_id: Optional[str] = Form(None, max_length=128),
                        files: list[UploadFile] = File(default=[]), lang=Depends(get_language)):
+    user = authenticated_user(request)
+    if not user:
+        fail(401, "login_required", "يجب تسجيل الدخول أولاً." if lang == "ar"
+             else "Please sign in first.")
     if not text.strip() and not files:
         fail(422, "empty_message", "اكتب رسالة أو أرفق ملفاً." if lang == "ar"
              else "Enter a message or attach a file.")
@@ -28,7 +32,15 @@ async def send_message(text: str = Form(""), case_id: Optional[int] = Form(None)
         require_case(case_id, lang, db)
     uploaded = [await adapt_upload(file) for file in files]
     try:
-        user_id, reply_id, saved, errors = chat.ask(text, lang, uploaded, focus_case_id=case_id, request_id=request_id)
+        investigator_name = (user.get("display_name") or user.get("name") or "").strip() or None
+        user_id, reply_id, saved, errors = chat.ask(
+            text,
+            lang,
+            uploaded,
+            focus_case_id=case_id,
+            request_id=request_id,
+            investigator_name=investigator_name,
+        )
     except ValueError:
         fail(409, "duplicate_request", "معرّف الطلب مستخدم لرسالة أخرى." if lang == "ar" else "Request ID already used for another message.")
     return {"message_id": user_id, "reply_id": reply_id, "files_saved": saved, "file_errors": errors}

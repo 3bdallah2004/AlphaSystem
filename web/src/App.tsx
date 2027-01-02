@@ -9,6 +9,13 @@ import {
   mdiChevronDown,
   mdiChevronLeft,
   mdiChevronRight,
+  mdiArrowDown,
+  mdiArrowExpand,
+  mdiArrowCollapse,
+  mdiCheck,
+  mdiContentCopy,
+  mdiDeleteOutline,
+  mdiFormatQuoteClose,
   mdiDownload,
   mdiFileDocumentOutline,
   mdiClose,
@@ -32,6 +39,8 @@ import {
   Suspense,
   useContext,
   useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -50,10 +59,14 @@ import {
   useParams,
   useSearchParams,
 } from "react-router-dom";
-import { api, Attachment, CaseDetail, CaseSummary, ChatAction, ChatMessage, GeoPoint } from "./api/client";
+import { api, Attachment, AuthProviders, AuthUser, CaseDetail, CaseSummary, ChatAction, ChatMessage, GeoPoint } from "./api/client";
+import { ChangePassword, PasswordSignIn } from "./PasswordAuth";
+import type { PasswordStep } from "./PasswordAuth";
 import { Language, translate } from "./i18n";
 import ThemeSwitcher from "./components/ThemeSwitcher";
-import { readStoredValue, writeStoredValue } from "./storage";
+import { readSession, readStoredValue, writeSession, writeStoredValue } from "./storage";
+import { ChatCasePicker } from "./components/ChatCasePicker";
+import { ChatSuggestions, ChatInput, matchesInConversation, type ChatDraft, type ComposerTool } from "./components/ChatTools";
 
 const MapCanvas = lazy(() => import("./components/MapCanvas"));
 const LocationPicker = lazy(() => import("./components/LocationPicker"));
@@ -88,7 +101,7 @@ function useLocale(): Locale {
   return locale;
 }
 
-function LocaleProvider({ children }: { children: ReactNode }) {
+export function LocaleProvider({ children }: { children: ReactNode }) {
   const [params, setParams] = useSearchParams();
   const stored = readStoredValue("alpha-language");
   const lang = (params.get("lang") === "en" || params.get("lang") === "ar"
@@ -122,26 +135,71 @@ function LocaleProvider({ children }: { children: ReactNode }) {
   return <LocaleContext.Provider value={value}>{children}</LocaleContext.Provider>;
 }
 
-function localizedPath(path: string, search: string, lang: Language) {
-  const [pathname, routeQuery = ""] = path.split("?", 2);
-  const params = new URLSearchParams(search);
-  params.delete("step");
-  params.delete("flow");
-  params.delete("suggest_failed");
-  new URLSearchParams(routeQuery).forEach((value, key) => params.set(key, value));
-  params.set("lang", lang);
-  return `${pathname}?${params.toString()}`;
+type AuthContextValue = { user: AuthUser; updateUser: (user: AuthUser) => void };
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+function useAuth(): AuthContextValue | null {
+  return useContext(AuthContext);
 }
 
-function App() {
+function AuthGate() {
+  const { lang } = useLocale();
+  const testUser: AuthUser = {
+    id: 1,
+    provider: "google",
+    name: "Test user",
+    display_name: null,
+    email: "test@example.com",
+    picture: null,
+    role: "user",
+  };
+  const [user, setUser] = useState<AuthUser | null | undefined>(
+    import.meta.env.MODE === "test" ? testUser : undefined,
+  );
+  const [authError, setAuthError] = useState(false);
+  const [authAttempt, setAuthAttempt] = useState(0);
+
+  useEffect(() => {
+    if (import.meta.env.MODE === "test") return;
+    let active = true;
+    setAuthError(false);
+    api.authMe(lang).then((value) => {
+      if (active) setUser(value);
+    }).catch(() => {
+      if (active) setAuthError(true);
+    });
+    return () => { active = false; };
+  }, [authAttempt, lang]);
+
+  if (user === undefined) {
+    return (
+      <main className="login-page">
+        <section className="login-card">
+          {authError
+            ? <>
+                <p className="login-error" role="alert">
+                  {lang === "ar" ? "تعذر التحقق من تسجيل الدخول. تحقق من الاتصال وحاول مجددًا." : "Unable to verify your sign-in. Check your connection and try again."}
+                </p>
+                <button className="button button-primary" onClick={() => setAuthAttempt((attempt) => attempt + 1)}>
+                  {lang === "ar" ? "إعادة المحاولة" : "Retry"}
+                </button>
+              </>
+            : <p>{lang === "ar" ? "جاري التحقق..." : "Checking..."}</p>}
+        </section>
+      </main>
+    );
+  }
+  if (!user) return <LoginPage onSignedIn={setUser} />;
+
   return (
-    <LocaleProvider>
+    <AuthContext.Provider value={{ user, updateUser: setUser }}>
       <LocaleContext.Consumer>
         {(locale) => (
           <AppErrorBoundary lang={locale?.lang ?? "ar"}>
             <Routes>
-              <Route element={<AppShell />}>
+              <Route element={<AppShell key={user.id} />}>
                 <Route index element={<Navigate to="/cases" replace />} />
+                <Route path="/login" element={<Navigate to="/cases" replace />} />
                 <Route path="/cases" element={<RegisterPage />} />
                 <Route path="/cases/map" element={<MapPage />} />
                 <Route path="/cases/chart" element={<CaseChartPage />} />
@@ -158,6 +216,96 @@ function App() {
           </AppErrorBoundary>
         )}
       </LocaleContext.Consumer>
+    </AuthContext.Provider>
+  );
+}
+
+export function LoginPage({ onSignedIn }: { onSignedIn: (user: AuthUser) => void }) {
+  const { lang, toggle } = useLocale();
+  const [step, setStep] = useState<PasswordStep>("login");
+  const [providers, setProviders] = useState<AuthProviders | null>(null);
+  const [providersError, setProvidersError] = useState(false);
+  useEffect(() => {
+    let active = true;
+    api.authProviders().then((value) => {
+      if (active) setProviders(value);
+    }).catch(() => {
+      if (active) setProvidersError(true);
+    });
+    return () => { active = false; };
+  }, []);
+  const error = new URLSearchParams(window.location.search).get("error");
+  const arabic = lang === "ar";
+  const errorText = error
+    ? (error === "google_not_configured"
+      ? (arabic ? "تسجيل Google غير مفعّل بعد؛ يلزم إعداد OAuth في Google Cloud." : "Google login is not configured yet. OAuth settings are required.")
+      : error === "facebook_not_configured"
+        ? (arabic ? "تسجيل Facebook غير مفعّل بعد؛ يلزم إعداد App في Meta." : "Facebook login is not configured yet. Meta app settings are required.")
+      : error === "not_allowed"
+        ? (arabic ? "هذا الحساب غير مصرّح له بالدخول. تواصل مع مسؤول النظام." : "This account is not allowed to sign in. Contact the administrator.")
+      : error.startsWith("google")
+        ? (arabic ? "تعذر تسجيل الدخول عبر Google. حاول مرة أخرى." : "Google login failed. Please try again.")
+      : error.startsWith("facebook")
+        ? (arabic ? "تعذر تسجيل الدخول عبر Facebook. حاول مرة أخرى." : "Facebook login failed. Please try again.")
+        : (arabic ? "تعذر تسجيل الدخول. حاول مرة أخرى." : "Login failed. Please try again."))
+    : "";
+  return (
+    <main className="login-page" dir={arabic ? "rtl" : "ltr"}>
+      <section className="login-card" aria-labelledby="login-title">
+        <svg className="brand-mark login-brand" aria-hidden="true" viewBox="0 0 100 96">
+          <path d="M50 2 58 17 21 90H3L10 76Z" fill="#3aa6ff" />
+          <path d="m50 2 47 90H72L38 40Z" fill="#1e7bff" />
+        </svg>
+        {step === "login" && errorText && <p className="login-error" role="alert">{errorText}</p>}
+        {providersError && <p className="login-error" role="alert">
+          {arabic ? "تعذر تحميل خيارات تسجيل الدخول. أعد تحميل الصفحة." : "Unable to load sign-in options. Please reload the page."}
+        </p>}
+        <PasswordSignIn lang={lang} step={step} onStep={setStep} signup={Boolean(providers?.signup)} onSignedIn={onSignedIn} />
+        {step === "login" && <>
+          <p className="login-divider">{arabic ? "أو" : "or"}</p>
+          <a className={`button google-login${providers?.google ? "" : " provider-disabled"}`}
+            href={providers?.google ? "/api/auth/google/login" : undefined}
+            aria-disabled={!providers?.google}>
+            {arabic ? "المتابعة باستخدام Google" : "Continue with Google"}
+          </a>
+          {providers && !providers.google && <p className="login-provider-status">
+            {arabic ? "تسجيل الدخول عبر Google غير مفعّل على الخادم." : "Google sign-in is not configured on the server."}
+          </p>}
+          <a className={`button button-primary facebook-login${providers?.facebook ? "" : " provider-disabled"}`}
+            href={providers?.facebook ? "/api/auth/facebook/login" : undefined}
+            aria-disabled={!providers?.facebook}>
+            {arabic ? "المتابعة باستخدام Facebook" : "Continue with Facebook"}
+          </a>
+          {providers && !providers.facebook && <p className="login-provider-status">
+            {arabic ? "تسجيل الدخول عبر Facebook غير مفعّل على الخادم." : "Facebook sign-in is not configured on the server."}
+          </p>}
+          {!providers && !providersError && <p className="login-provider-status">
+            {arabic ? "جاري تحميل خيارات تسجيل الدخول..." : "Loading sign-in options..."}
+          </p>}
+        </>}
+        <button className="button button-secondary" onClick={toggle}>
+          {arabic ? "English" : "العربية"}
+        </button>
+      </section>
+    </main>
+  );
+}
+
+function localizedPath(path: string, search: string, lang: Language) {
+  const [pathname, routeQuery = ""] = path.split("?", 2);
+  const params = new URLSearchParams(search);
+  params.delete("step");
+  params.delete("flow");
+  params.delete("suggest_failed");
+  new URLSearchParams(routeQuery).forEach((value, key) => params.set(key, value));
+  params.set("lang", lang);
+  return `${pathname}?${params.toString()}`;
+}
+
+function App() {
+  return (
+    <LocaleProvider>
+      <AuthGate />
     </LocaleProvider>
   );
 }
@@ -189,7 +337,11 @@ class AppErrorBoundary extends Component<{ children: ReactNode; lang: Language }
   }
 }
 
+type AskAssistant = (prompt: string, tool?: ComposerTool) => void;
+const AskContext = createContext<AskAssistant | null>(null);
+
 function AppShell() {
+  const ask = useRef<AskAssistant>(null);
   const { lang, t, toggle } = useLocale();
   const location = useLocation();
   const navigate = useNavigate();
@@ -258,19 +410,22 @@ function AppShell() {
             <button className={lang === "en" ? "active" : ""} aria-pressed={lang === "en"}
               onClick={() => lang !== "en" && toggle()}>English</button>
           </div>
+          <AccountMenu />
           {!isAbout && <button className="icon-button mobile-menu-button" aria-label={t("menu")} aria-expanded={menuOpen}
             onClick={openMenu}><Icon path={mdiMenu} size={1} /></button>
           }
         </div>
       </header>
       <main className={`main-content ${isAbout ? "main-content-about" : ""}`}>
-        <div className="route-view" key={location.pathname}><Outlet /></div>
+        <AskContext.Provider value={(prompt, tool) => ask.current?.(prompt, tool)}>
+          <div className="route-view" key={location.pathname}><Outlet /></div>
+        </AskContext.Provider>
       </main>
-      {!isAbout && <ChatWidget />}
+      {!isAbout && <ChatWidget ref={ask} />}
       {menuOpen && <div className={`mobile-menu-backdrop ${menuClosing ? "menu-closing" : ""}`} onMouseDown={(event) => {
         if (event.target === event.currentTarget) closeMenu();
       }}>
-        <section className="mobile-menu-panel" dir={lang} role="dialog" aria-modal="true" aria-label={t("menu")}>
+        <section className="mobile-menu-panel" dir={lang === "ar" ? "rtl" : "ltr"} role="dialog" aria-modal="true" aria-label={t("menu")}>
           <div className="mobile-menu-heading"><strong>{t("menu")}</strong>
             <button className="icon-button" aria-label={t("close")} onClick={closeMenu}><Icon path={mdiClose} size={0.9} /></button>
           </div>
@@ -282,6 +437,103 @@ function AppShell() {
           </button>
         </section>
       </div>}
+    </div>
+  );
+}
+
+function AccountMenu() {
+  const { lang, t } = useLocale();
+  const auth = useAuth();
+  const [open, setOpen] = useState(false);
+  const [displayName, setDisplayName] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [profileError, setProfileError] = useState("");
+  const [logoutError, setLogoutError] = useState(false);
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const user = auth?.user;
+    setDisplayName(user?.display_name || user?.name || "");
+  }, [auth?.user.display_name, auth?.user.name]);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    const closeOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !panelRef.current?.contains(event.target)) setOpen(false);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    document.addEventListener("pointerdown", closeOutside);
+    return () => {
+      window.removeEventListener("keydown", closeOnEscape);
+      document.removeEventListener("pointerdown", closeOutside);
+    };
+  }, [open]);
+
+  if (!auth) return null;
+  const { user } = auth;
+  const name = user.display_name || user.name || t("investigator");
+  const provider = t(user.provider === "google" ? "googleProvider"
+    : user.provider === "facebook" ? "facebookProvider" : "passwordProvider");
+
+  const saveProfile = async (event: FormEvent) => {
+    event.preventDefault();
+    setSaving(true);
+    setSaved(false);
+    setProfileError("");
+    try {
+      const updated = await api.updateAuthProfile(displayName.trim(), lang);
+      auth.updateUser(updated);
+      setDisplayName(updated.display_name || updated.name || "");
+      setSaved(true);
+    } catch (error) {
+      setProfileError(error instanceof Error ? error.message : t("profileSaveError"));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const signOut = async () => {
+    setLogoutError(false);
+    try {
+      await api.logout();
+      window.location.assign(`/login?lang=${lang}`);
+    } catch {
+      setLogoutError(true);
+    }
+  };
+
+  return (
+    <div className="account-menu" ref={panelRef} dir={lang === "ar" ? "rtl" : "ltr"}>
+      <button className="account-trigger" aria-label={`${t("account")}: ${name}`}
+        aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen((value) => !value)}>
+        <span className="account-avatar" aria-hidden="true">{Array.from(name)[0] || "?"}</span>
+        <span className="account-trigger-name">{name}</span>
+        <Icon path={mdiChevronDown} size={0.7} />
+      </button>
+      {open && <section className="account-panel" role="dialog" aria-label={t("accountDetails")}>
+        <h2>{t("accountDetails")}</h2>
+        <div className="account-details">
+          <div><span>{t("email")}</span><strong>{user.email || t("notProvided")}</strong></div>
+          <div><span>{t("signInMethod")}</span><strong>{provider}</strong></div>
+        </div>
+        <form className="account-form" onSubmit={saveProfile}>
+          <label htmlFor="account-display-name">{t("displayName")}</label>
+          <input id="account-display-name" value={displayName} maxLength={80} required
+            onChange={(event) => { setDisplayName(event.target.value); setSaved(false); setProfileError(""); }} />
+          <button className="button button-primary" type="submit" disabled={saving}>
+            {saving ? t("saving") : t("saveProfile")}
+          </button>
+          {saved && <p className="account-success" role="status">{t("profileSaved")}</p>}
+          {profileError && <p className="login-error" role="alert">{profileError}</p>}
+        </form>
+        {user.provider === "password" && <ChangePassword lang={lang} username={user.name ?? ""} />}
+        {logoutError && <p className="login-error" role="alert">{t("logoutFailed")}</p>}
+        <button className="button button-secondary account-signout" onClick={signOut}>{lang === "ar" ? "تسجيل الخروج" : "Sign out"}</button>
+      </section>}
     </div>
   );
 }
@@ -431,12 +683,13 @@ function typeSeverityRows(stats: CaseStats | undefined, lang: Language) {
 
 function RegisterPage() {
   const { lang, t } = useLocale();
+  const ask = useContext(AskContext);
   const location = useLocation();
   const results = useCaseResults();
   const cases = results.data?.cases ?? [];
   const stats = results.data?.stats as CaseStats | undefined;
   const lastCaseId = readStoredValue("alpha-last-case");
-  const lastCaseName = sessionStorage.getItem("alpha-last-case-name");
+  const lastCaseName = readSession("alpha-last-case-name");
   return (
     <section className="register-page">
       <PageHeading eyebrow="ALPHA / REGISTER" title={t("allCases")} />
@@ -453,6 +706,10 @@ function RegisterPage() {
           <span>{lastCaseName || `#${lastCaseId}`}</span>
         </Link>}
         <div className="register-action-buttons">
+          {cases.length > 1 && <button type="button" className="button button-secondary button-small"
+            onClick={() => ask?.("", "cases")}>
+            <Icon path={mdiMessageTextOutline} size={0.8} />{t("compareInChat")}
+          </button>}
           <a className="button button-secondary button-small" href={`/api/cases/export.csv?lang=${lang}`}>
             <Icon path={mdiDownload} size={0.8} />{t("exportCsv")}
           </a>
@@ -626,7 +883,7 @@ function Workspace({ mode }: { mode: "report" | "sources" }) {
   useEffect(() => {
     if (current) {
       writeStoredValue("alpha-last-case", String(current.id));
-      if (current.case_name) sessionStorage.setItem("alpha-last-case-name", current.case_name);
+      if (current.case_name) writeSession("alpha-last-case-name", current.case_name);
     }
   }, [current?.case_name, current?.id]);
 
@@ -712,10 +969,10 @@ function Workspace({ mode }: { mode: "report" | "sources" }) {
                 <CaseStatus value={current.status} /><Severity value={current.severity} /></div>
             </div>
             <div className="source-layout">
-              <aside className="source-sidebar" dir={lang}>
+              <aside className="source-sidebar" dir={lang === "ar" ? "rtl" : "ltr"}>
                 <SourcesInspector caseId={Number(id)} caseDetail={current} returnTo={dataPath} />
               </aside>
-              <div className="source-main" dir={lang}>
+              <div className="source-main" dir={lang === "ar" ? "rtl" : "ltr"}>
                 <div className="mode-tabs">
                   <NavLink end className="active" to={localizedPath(`/cases/${id}`, querySuffix, lang)}><Icon path={mdiFileDocumentOutline} size={0.8} />{t("report")}</NavLink>
                   <Link to={localizedPath(sourcesPath, querySuffix, lang)}><Icon path={mdiPaperclip} size={0.8} />{t("sources")}<span className="tab-count">{current.attachments.length}</span></Link>
@@ -824,8 +1081,8 @@ function ReportView({ caseDetail, onAnalyze, busy, onDelete }: {
       {caseDetail.status === "analyzing" && <div className="notice notice-info"><span className="spinner" />{t("analyzing")}</div>}
       {caseDetail.status === "failed" && <div className="notice notice-danger"><Icon path={mdiAlertCircleOutline} size={0.9} />{t("failed")}</div>}
       {caseDetail.status === "draft" && <div className="notice notice-info">{t("noReport")}</div>}
-      {currentVersion ? previousReport ? <ReportDocument items={Object.entries(previousReport)} /> :
-        <ReportDocument text={currentVersion.report_text} /> :
+      {currentVersion ? previousReport ? <ReportDocument items={Object.entries(previousReport)} previous /> :
+        <ReportDocument text={currentVersion.report_text} previous /> :
         items.length ? <ReportDocument items={items} /> : caseDetail.report_raw ? <ReportDocument text={caseDetail.report_raw} /> : null}
       {(caseDetail.status === "draft" || caseDetail.status === "failed") && (
         <div className="report-empty-action"><button className="button button-primary" onClick={onAnalyze} disabled={busy}>
@@ -851,13 +1108,46 @@ function parseReportText(text: string): Record<string, unknown> | null {
   }
 }
 
-function ReportDocument({ items, text }: { items?: [string, unknown][]; text?: string }) {
-  if (text) return <article className="report-document"><pre>{text}</pre></article>;
+function AskButton({ title, prompt, excerpt }: { title: string; prompt: string; excerpt?: string }) {
+  const { t } = useLocale();
+  const ask = useContext(AskContext);
+  const prepare = () => {
+    // Include the displayed text even when a historical report is selected.
+    const passage = excerpt?.trim() ?? "";
+    const quote = passage.length > 2000 ? passage.slice(0, 2000) + "…" : passage;
+    ask?.(quote ? `${prompt}\n\n${t("excerpt")} · ${title}\n${quote}` : prompt);
+  };
+  return <button type="button" className="ask-alpha" aria-label={`${t("askAlpha")} · ${title}`} onClick={prepare}>
+    <Icon path={mdiMessageTextOutline} size={0.72} />{t("askAlpha")}
+  </button>;
+}
+
+function reportText(value: unknown): string {
+  if (Array.isArray(value)) return value.map(reportText).join("\n");
+  if (value && typeof value === "object") {
+    return Object.entries(value).map(([label, part]) => `${label} — ${reportText(part)}`).join("\n");
+  }
+  return String(value ?? "—");
+}
+
+function ReportDocument({ items, text, previous }: { items?: [string, unknown][]; text?: string; previous?: boolean }) {
+  const { t } = useLocale();
+  const source = previous ? t("previousReport") : t("report");
+  if (text) return <article className="report-document">
+    <div className="raw-ask"><AskButton title={source} prompt={t("askSection")} excerpt={text} /></div>
+    <pre>{text}</pre>
+  </article>;
   return (
     <article className="report-document">
       {items?.map(([title, value], index) => (
         <section className={`report-section ${index === 0 ? "report-lead" : ""}`} key={title}>
-          <div className="section-kicker">0{index + 1}</div><div><h2>{title}</h2><ReportValue value={value} /></div>
+          <div className="section-kicker">{String(index + 1).padStart(2, "0")}</div>
+          <div className="report-body">
+            <div className="report-heading"><h2>{title}</h2>
+              <AskButton title={`${source} · ${title}`} prompt={t("askSection")} excerpt={reportText(value)} />
+            </div>
+            <ReportValue value={value} />
+          </div>
         </section>
       ))}
     </article>
@@ -865,10 +1155,10 @@ function ReportDocument({ items, text }: { items?: [string, unknown][]; text?: s
 }
 
 function ReportValue({ value }: { value: unknown }) {
-  if (Array.isArray(value)) return <ul>{value.map((item, i) => <li key={i}>{String(item)}</li>)}</ul>;
+  if (Array.isArray(value)) return <ul>{value.map((item, i) => <li key={i}>{reportText(item)}</li>)}</ul>;
   if (value && typeof value === "object") {
     return <dl className="report-fields">{Object.entries(value).map(([key, item]) =>
-      <div key={key}><dt>{key}</dt><dd>{String(item)}</dd></div>)}</dl>;
+      <div key={key}><dt>{key}</dt><dd>{reportText(item)}</dd></div>)}</dl>;
   }
   return <p>{String(value ?? "—")}</p>;
 }
@@ -888,6 +1178,7 @@ function SourcesInspector({ caseId, caseDetail, returnTo }: {
   const uploadMutation = useMutation({
     mutationFn: (input: File[]) => api.upload(caseId, input, lang),
     onSuccess: () => {
+      setPreview(null);
       void client.invalidateQueries({ queryKey: ["attachments", caseId] });
       void client.invalidateQueries({ queryKey: ["case", String(caseId)] });
     },
@@ -911,6 +1202,7 @@ function SourcesInspector({ caseId, caseDetail, returnTo }: {
           </Link>
         </div>
         <div className="original-text">{caseDetail.case_text}</div>
+        <AskButton title={t("originalReport")} prompt={t("askOriginal")} />
       </section>
       <section className="source-section">
         <div className="section-heading"><div><span className="eyebrow">02 / EVIDENCE</span><h2>{t("attachment")}</h2></div>
@@ -932,7 +1224,9 @@ function SourcesInspector({ caseId, caseDetail, returnTo }: {
           {t("previewRead")}
         </button>
         {previewMutation.isError && <div className="notice notice-danger">{t("previewError")} {previewMutation.error.message}</div>}
-        {preview && <div className="preview-box"><pre>{preview.text || t("readError")}</pre>{preview.errors.map((error) => <p key={error}>{error}</p>)}</div>}
+        {preview && <div className="preview-box">
+          {preview.text && <AskButton title={t("attachment")} prompt={t("askPreview")} excerpt={preview.text} />}
+          <pre>{preview.text || t("readError")}</pre>{preview.errors.map((error) => <p key={error}>{error}</p>)}</div>}
       </section>
       <section className="source-section location-card"><span className="eyebrow">03 / LOCATION</span><h2>{t("location")}</h2>
         <p>{caseDetail.location || t("noLocation")}</p>
@@ -979,34 +1273,94 @@ function useOpenCaseId(): number | null {
   return match ? Number(match[1]) : null;
 }
 
-function ChatWidget() {
+type ChatSubmission = ChatDraft & { caseId: number | null; lang: Language; key: string; scope: string };
+
+function ChatWidget({ ref }: { ref: React.Ref<AskAssistant> }) {
   const { lang, t } = useLocale();
+  const auth = useAuth();
   const location = useLocation();
   const client = useQueryClient();
   const openCaseId = useOpenCaseId();
-  const [open, setOpen] = useState(() => sessionStorage.getItem("alpha-chat-open") === "1");
-  const [text, setText] = useState(() => sessionStorage.getItem("alpha-chat-draft") ?? "");
-  const [fileList, setFileList] = useState<FileList | null>(null);
+  const userId = auth?.user.id;
+  const openKey = `alpha-chat-open:${userId}`;
+  const [open, setOpen] = useState(() => readSession(openKey) === "1");
+  const [large, setLarge] = useState(false);
+  const [tool, setTool] = useState<ComposerTool>(null);
+  const [search, setSearch] = useState<string | null>(null);
+  const [fileErrors, setFileErrors] = useState<string[]>([]);
+  const panelRef = useRef<HTMLElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const launcher = useRef<HTMLButtonElement>(null);
   const transcriptRef = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
+  const [away, setAway] = useState(false);
   const [hasNewMessages, setHasNewMessages] = useState(false);
-  const messageKey = ["messages", lang];
   const sending = useRef(false);
-  const submission = useRef<{ text: string; caseId: number | null; lang: string; files: File[]; key: string } | null>(null);
+  const submissions = useRef(new Map<string, ChatSubmission>());
+  const messageKey = ["messages", userId];
+  // The transcript is shared. Unsent text and uploads belong to the case in view.
+  const scope = `alpha-chat-draft:${userId}:${openCaseId ?? "register"}`;
+  const drafts = useRef(new Map<string, ChatDraft>());
+  const [draft, setDraft] = useState<ChatDraft>(() => ({ text: readSession(scope) ?? "", files: [] }));
+  const activeScope = useRef(scope);
+  useLayoutEffect(() => {
+    activeScope.current = scope;
+    setDraft(drafts.current.get(scope) ?? { text: readSession(scope) ?? "", files: [] });
+    setTool(null);
+  }, [scope]);
 
+  function saveDraft(next: ChatDraft, key = scope) {
+    drafts.current.set(key, next);
+    writeSession(key, next.text);
+    if (key === activeScope.current) setDraft(next);
+  }
+  function jumpToEnd() {
+    nearBottom.current = true;
+    setAway(false);
+    setHasNewMessages(false);
+    if (transcriptRef.current) transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight;
+  }
+  function insertPrompt(prompt: string, nextTool: ComposerTool = null) {
+    setOpen(true);
+    setTool(nextTool);
+    setSearch(null);
+    if (!prompt) return;
+    const text = draft.text.trim() ? draft.text + "\n\n" + prompt : prompt;
+    saveDraft({ ...draft, text });
+    requestAnimationFrame(() => {
+      const input = inputRef.current;
+      input?.focus();
+      input?.setSelectionRange(text.length, text.length);
+    });
+  }
+  useImperativeHandle(ref, () => insertPrompt);
+
+  const close = () => {
+    setOpen(false);
+    setTool(null);
+    setSearch(null);
+    requestAnimationFrame(() => launcher.current?.focus({ preventScroll: true }));
+  };
   useEffect(() => {
-    sessionStorage.setItem("alpha-chat-open", open ? "1" : "0");
+    writeSession(openKey, open ? "1" : "");
     if (!open) return;
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [open]);
+    if (!panelRef.current?.contains(document.activeElement)) {
+      const target = window.matchMedia?.("(pointer: coarse)").matches ? panelRef : inputRef;
+      target.current?.focus({ preventScroll: true });
+    }
+  }, [open, openKey]);
   useEffect(() => {
-    if (text) sessionStorage.setItem("alpha-chat-draft", text);
-    else sessionStorage.removeItem("alpha-chat-draft");
-  }, [text]);
+    if (!open) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+      if (tool) setTool(null);
+      else if (search !== null) setSearch(null);
+      else close();
+      inputRef.current?.focus();
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [open, tool, search]);
 
   const openCase = useQuery({
     queryKey: ["case", String(openCaseId), lang],
@@ -1016,11 +1370,13 @@ function ChatWidget() {
   const messages = useQuery({
     queryKey: messageKey,
     queryFn: () => api.messages(lang),
-    enabled: open,
-    refetchInterval: (query) => query.state.data?.some((message) => message.status === "pending") ? 1000 : false,
+    enabled: (query) => open || Boolean(query.state.data?.some((row) => row.status === "pending")),
+    refetchInterval: (query) => query.state.data?.some((message) =>
+      message.status === "pending" || message.action?.status === "applying") ? 1000 : false,
   });
+  const refresh = () => client.invalidateQueries({ queryKey: messageKey });
   const send = useMutation({
-    mutationFn: (input: NonNullable<typeof submission.current>) => {
+    mutationFn: (input: ChatSubmission) => {
       const form = new FormData();
       form.set("text", input.text);
       form.set("request_id", input.key);
@@ -1028,138 +1384,185 @@ function ChatWidget() {
       input.files.forEach((file) => form.append("files", file));
       return api.sendMessage(form, input.lang);
     },
-    onMutate: async () => {
-      await client.cancelQueries({ queryKey: messageKey });
-      const previous = client.getQueryData<ChatMessage[]>(messageKey);
-      const optimistic: ChatMessage = {
-        id: -Date.now(), case_id: 0, role: "user", content: text, status: "ok",
-        error: null, reply_to: null, attachments: [],
-      };
-      client.setQueryData<ChatMessage[]>(messageKey, (current) => [...(current ?? []), optimistic]);
-      nearBottom.current = true;
-      return { previous };
+    onError: (_error, input) => {
+      const latest = drafts.current.get(input.scope);
+      saveDraft({
+        text: latest?.text ? [input.text, latest.text].filter(Boolean).join("\n\n") : input.text,
+        files: input.files,
+      }, input.scope);
     },
-    onError: (_error, _variables, context) => {
-      if (context?.previous) client.setQueryData(messageKey, context.previous);
-    },
-    onSuccess: (_result, input) => {
-      setText((current) => current === input.text ? "" : current);
-      setFileList(null);
-      submission.current = null;
-      void client.invalidateQueries({ queryKey: messageKey });
+    onSuccess: async (result, input) => {
+      submissions.current.delete(input.scope);
+      setFileErrors(result.file_errors ?? []);
+      await refresh();
     },
     onSettled: () => { sending.current = false; },
   });
   const clear = useMutation({
     mutationFn: () => api.clearMessages(lang),
-    onSuccess: () => client.invalidateQueries({ queryKey: messageKey }),
+    onSuccess: async () => {
+      await client.cancelQueries({ queryKey: messageKey });
+      client.setQueryData(messageKey, []);
+      setFileErrors([]);
+      setSearch(null);
+      retry.reset();
+      decide.reset();
+      jumpToEnd();
+    },
   });
   const retry = useMutation({
     mutationFn: (messageId: number) => api.retry(messageId, lang),
-    onSuccess: () => client.invalidateQueries({ queryKey: messageKey }),
+    onSettled: refresh,
   });
   const decide = useMutation({
     mutationFn: ({ messageId, confirm }: { messageId: number; confirm: boolean }) =>
       confirm ? api.confirmAction(messageId, lang) : api.cancelAction(messageId, lang),
-    // Refresh the conversation even when the change was refused, so the card shows why;
-    // a confirmed change shows up on every page that lists or shows cases.
     onSettled: async () => {
-      await client.invalidateQueries({ queryKey: messageKey });
-      await client.invalidateQueries({ queryKey: ["cases"] });
-      await client.invalidateQueries({ queryKey: ["case"] });
+      await Promise.all([refresh(), client.invalidateQueries({ queryKey: ["cases"] }),
+        client.invalidateQueries({ queryKey: ["case"] })]);
     },
   });
-  useEffect(() => {
-    if (nearBottom.current && transcriptRef.current) {
-      transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight;
-      setHasNewMessages(false);
-    } else if (messages.data?.length) {
-      setHasNewMessages(true);
-    }
-  }, [messages.data, open]);
+  const rows = messages.data ?? [];
+  const pending = rows.some((row) => row.status === "pending" || row.action?.status === "applying");
+  const query = search?.trim() ?? "";
+  const visible = matchesInConversation(rows, query);
+  const lastReply = rows.filter((row) => row.role === "assistant" && row.status !== "pending").length;
+  const previousReply = useRef(lastReply);
+  useLayoutEffect(() => {
+    if (!open || query) return;
+    if (nearBottom.current) jumpToEnd();
+    else if (lastReply > previousReply.current) setHasNewMessages(true);
+    previousReply.current = lastReply;
+  }, [open, messages.data, lastReply, query, large, send.isPending, tool]);
 
-  const canSend = !send.isPending && Boolean(text.trim() || fileList?.length);
-  const sendCurrent = () => {
-    if (!canSend || sending.current) return;
-    const files = Array.from(fileList ?? []);
-    const previous = submission.current;
-    if (!previous || previous.text !== text || previous.caseId !== openCaseId || previous.lang !== lang ||
-      previous.files.length !== files.length || previous.files.some((file, index) => file !== files[index])) {
-      submission.current = { text, caseId: openCaseId, lang, files, key: crypto.randomUUID() };
-    }
+  function sendCurrent() {
+    if (sending.current || clear.isPending || (!draft.text.trim() && !draft.files.length)) return;
+    const previous = submissions.current.get(scope);
+    const sameRequest = previous && previous.text === draft.text && previous.lang === lang && previous.files === draft.files;
+    const input = sameRequest ? previous : { ...draft, caseId: openCaseId, lang, key: crypto.randomUUID(), scope };
+    submissions.current.set(scope, input);
     sending.current = true;
-    send.mutate(submission.current!);
-  };
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    sendCurrent();
-  };
-  const pending = (messages.data ?? []).some((message) => message.status === "pending");
+    saveDraft({ text: "", files: [] });
+    setSearch(null);
+    setTool(null);
+    setFileErrors([]);
+    jumpToEnd();
+    send.mutate(input);
+    inputRef.current?.focus();
+  }
 
   if (!open) {
     return (
-      <button className="chat-launcher" aria-label={t("openAssistant")} title={t("openAssistant")}
-        onClick={() => { nearBottom.current = true; setOpen(true); }}>
+      <button ref={launcher} className="chat-launcher" aria-label={t("openAssistant")} title={t("openAssistant")}
+        onClick={() => { jumpToEnd(); setOpen(true); }}>
         <Icon path={mdiMessageTextOutline} size={1.1} />
         {pending && <span className="chat-launcher-dot" />}
       </button>
     );
   }
+  const history = rows.length > 0 || send.isPending;
+  const suggestions = <ChatSuggestions lang={lang} focused={openCaseId !== null} onInsert={insertPrompt} />;
+  const expandLabel = t(large ? "closeLarge" : "openLarge");
+  const current = openCase.data;
+  const lockActions = clear.isPending || decide.isPending || retry.isPending;
   return (
-    <section className="chat-panel" dir={lang} role="dialog" aria-label={t("assistant")}>
+    <section ref={panelRef} tabIndex={-1} className={`chat-panel${large ? " chat-large" : ""}`}
+      dir={lang === "ar" ? "rtl" : "ltr"} role="dialog" aria-label={t("assistant")}>
       <div className="conversation">
         <div className="conversation-top">
-          <div><h2>{t("assistant")}</h2><small className="muted">{t("assistantHint")}</small></div>
+          <img src="/alpha-mark.svg" width="28" height="28" alt="" />
+          <div className="chat-title"><h2>{t("assistant")}</h2>
+            <small>{pending ? t("replying") : t("registerScope")}</small>
+          </div>
           <div className="chat-panel-actions">
-            <button className="text-button danger-text" disabled={!messages.data?.length}
-              onClick={() => window.confirm(t("clearChat")) && clear.mutate()}>{t("clearChat")}</button>
-            <button className="icon-button" aria-label={t("close")} title={t("close")} onClick={() => setOpen(false)}>
-              <Icon path={mdiClose} size={0.85} />
+            <button className="icon-button" aria-label={t("searchChat")} title={t("searchChat")} aria-expanded={search !== null}
+              onClick={() => { setSearch(search === null ? "" : null); setTool(null); }}>
+              <Icon path={mdiMagnify} size={0.86} />
+            </button>
+            <button className="icon-button chat-expand" aria-label={expandLabel} title={expandLabel} onClick={() => setLarge(!large)}>
+              <Icon path={large ? mdiArrowCollapse : mdiArrowExpand} size={0.82} />
+            </button>
+            <button className="icon-button chat-clear" aria-label={t("clearChat")} title={t("clearChat")}
+              disabled={!rows.length || lockActions || send.isPending}
+              onClick={() => window.confirm(t("clearChatWarning")) && clear.mutate()}>
+              <Icon path={mdiDeleteOutline} size={0.84} />
+            </button>
+            <button className="icon-button" aria-label={t("close")} title={t("close")} onClick={close}>
+              <Icon path={mdiClose} size={0.9} />
             </button>
           </div>
         </div>
         {openCaseId !== null && (
           <div className="chat-focus">
+            <Icon path={mdiFileDocumentOutline} size={0.78} />
             <span>{t("askingAbout")}</span>
-            <Link to={localizedPath(`/cases/${openCaseId}`, location.search, lang)}>
-              <span className="ltr">{openCase.data?.case_number || `#${openCaseId}`}</span>
-              {openCase.data?.case_name ? ` · ${openCase.data.case_name}` : ""}
+            <Link to={localizedPath(`/cases/${openCaseId}`, location.search, lang)} onClick={close}>
+              <bdi dir="ltr">{current?.case_number || `#${openCaseId}`}</bdi>
+              {current?.case_name ? ` · ${current.case_name}` : ""}
             </Link>
           </div>
         )}
-        <div className="transcript" ref={transcriptRef} onScroll={(event) => {
-          const element = event.currentTarget;
-          nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 100;
-          if (nearBottom.current) setHasNewMessages(false);
-        }}>
-          {messages.isPending ? <Loading /> : messages.isError ? <ErrorPanel message={t("error")} /> :
-            (messages.data ?? []).length === 0 ? <EmptyState title={t("noMessages")} /> :
-            (messages.data ?? []).map((message) => (
-              <MessageBubble key={message.id} message={message} onRetry={() => retry.mutate(message.id)}
-                onDecide={(confirm) => decide.mutate({ messageId: message.id, confirm })}
-                deciding={decide.isPending && decide.variables?.messageId === message.id}
-                decideError={decide.isError && decide.variables?.messageId === message.id ? decide.error.message : ""} />
-            ))}
-          {hasNewMessages && <button className="button button-secondary new-reply-button"
-            onClick={() => { if (transcriptRef.current) transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight; }}>
-            {t("newReply")}
+        {search !== null && <div className="chat-search">
+          <Icon path={mdiMagnify} size={0.85} />
+          <input autoFocus type="search" value={search} aria-label={t("searchChat")} placeholder={t("searchChat")}
+            onChange={(event) => { setSearch(event.target.value); jumpToEnd(); }} />
+          <button className="icon-button" aria-label={t("searchClear")} onClick={() => setSearch(null)}>
+            <Icon path={mdiClose} size={0.75} />
+          </button>
+        </div>}
+        {messages.isError && <div className="chat-warning" role="alert">{t("error")}
+          <button className="text-button" onClick={() => void messages.refetch()}>{t("retry")}</button>
+        </div>}
+        <div className="chat-scroll">
+          <div className="transcript" role="log" aria-label={t("allChat")} aria-live={query ? "off" : "polite"}
+            ref={transcriptRef} onScroll={(event) => {
+              const element = event.currentTarget;
+              nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 75;
+              setAway(!nearBottom.current);
+              if (nearBottom.current) setHasNewMessages(false);
+            }}>
+            {messages.isPending ? <Loading /> : !messages.isError && !history && !query ? (
+              <div className="chat-welcome">
+                <h3>{t(openCaseId === null ? "askGeneral" : "askCase")}</h3>
+                <p>{t("assistantHint")}</p>
+                {suggestions}
+              </div>
+            ) : query && !visible.length ? <p className="chat-no-results">{t("noMatchesChat")}</p> :
+              visible.map((message) => (
+                <MessageBubble key={message.id} message={message} onRetry={() => retry.mutate(message.id)}
+                  onDecide={(confirm) => decide.mutate({ messageId: message.id, confirm })}
+                  onQuote={insertPrompt} onNavigate={close} deciding={lockActions}
+                  decideError={decide.isError && decide.variables?.messageId === message.id ? decide.error.message : ""} />
+              ))}
+            {send.isPending && !query && !rows.some((row) => row.request_id === send.variables.key) &&
+              <div className="message-row message-mine">
+                <div className="message-meta">{t("sendingChat")}</div>
+                <div className="message-bubble" dir="auto">{send.variables.text || send.variables.files.map((f) => f.name).join(", ")}</div>
+              </div>}
+          </div>
+          {away && !query && <button className="new-reply-button button button-secondary button-small"
+            aria-label={t(hasNewMessages ? "newReply" : "showLatest")} onClick={jumpToEnd}>
+            <Icon path={mdiArrowDown} size={0.8} />{hasNewMessages && t("newReply")}
           </button>}
         </div>
-        <form className="composer" onSubmit={submit}>
-          {fileList && fileList.length > 0 && <div className="composer-files">{Array.from(fileList).map((file) => <span key={file.name}>{file.name}</span>)}</div>}
-          <div className="composer-row">
-            <label className="icon-button attach-button" title={t("upload")}>＋<input className="sr-only" type="file" multiple onChange={(event) => setFileList(event.target.files)} /></label>
-            <textarea value={text} rows={1} autoFocus onChange={(event) => setText(event.target.value)}
-              placeholder={t("writeMessage")} onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  sendCurrent();
-                }
-              }} />
-            <button className="button button-primary send-button" type="submit" disabled={!canSend}>{t("send")}</button>
-          </div>
-          {send.isError && <p className="form-error">{send.error.message}</p>}
-        </form>
+        {tool === "cases" && <ChatCasePicker key={scope} lang={lang} openCaseId={openCaseId}
+          onInsert={insertPrompt} onClose={() => { setTool(null); inputRef.current?.focus(); }} />}
+        {tool === "suggestions" && history && <div className="chat-prompt-tray">{suggestions}</div>}
+        {fileErrors.length > 0 && <div className="chat-warning" role="alert">
+          <button className="icon-button" aria-label={t("close")} onClick={() => setFileErrors([])}><Icon path={mdiClose} size={0.75} /></button>
+          <strong>{t("fileErrorChat")}</strong>{fileErrors.map((error, i) => <p key={i}>{error}</p>)}
+        </div>}
+        {(send.isError || clear.isError || retry.isError) && <div className="chat-warning" role="alert">
+          {(send.error ?? clear.error ?? retry.error)?.message}
+          <button className="icon-button" aria-label={t("close")} onClick={() => {
+            if (send.isError) send.reset();
+            if (clear.isError) clear.reset();
+            if (retry.isError) retry.reset();
+          }}><Icon path={mdiClose} size={0.75} /></button>
+        </div>}
+        <ChatInput lang={lang} draft={draft} inputRef={inputRef} onChange={saveDraft}
+          hasHistory={history} tool={tool} onTool={(next) => { setTool(next); setSearch(null); }}
+          sending={send.isPending} disabled={clear.isPending} onSend={sendCurrent} />
       </div>
     </section>
   );
@@ -1167,27 +1570,57 @@ function ChatWidget() {
 
 type MessageBubbleProps = {
   message: ChatMessage;
+  onQuote: AskAssistant;
+  onNavigate: () => void;
   onRetry: () => void;
   onDecide: (confirm: boolean) => void;
   deciding: boolean;
   decideError: string;
 };
 
-function MessageBubble({ message, onRetry, onDecide, deciding, decideError }: MessageBubbleProps) {
+function MessageBubble({ message, onRetry, onDecide, deciding, decideError, onQuote, onNavigate }: MessageBubbleProps) {
   const { lang, t } = useLocale();
+  const location = useLocation();
+  const [copy, setCopy] = useState<"done" | "failed" | null>(null);
+  useEffect(() => {
+    if (!copy) return;
+    const timer = window.setTimeout(() => setCopy(null), 2400);
+    return () => window.clearTimeout(timer);
+  }, [copy]);
+  const copyMessage = async () => {
+    try {
+      await navigator.clipboard.writeText(message.content);
+      setCopy("done");
+    } catch { setCopy("failed"); }
+  };
+  const auth = useAuth();
   const mine = message.role === "user";
+  const investigatorName = message.author_name || auth?.user.display_name || auth?.user.name || t("investigator");
   return (
     <article className={`message-row ${mine ? "message-mine" : "message-theirs"}`}>
-      <div className="message-meta">{mine ? (lang === "ar" ? "أنت" : "You") : "Alpha"} <time>{message.status}</time></div>
+      <div className="message-meta">
+        <span>{mine ? investigatorName : "Alpha"}</span>
+        {message.focus_case_id && <Link dir="ltr" onClick={onNavigate}
+          to={localizedPath(`/cases/${message.focus_case_id}`, location.search, lang)}
+          aria-label={t("relatedCase") + " #" + message.focus_case_id}>#{message.focus_case_id}</Link>}
+        {message.status === "failed" && <span>{t("chatFailed")}</span>}
+      </div>
       {(message.status !== "ok" || message.content || !message.action) && <div className="message-bubble">
-        {message.status === "pending" ? <span className="typing"><i /><i /><i /></span> : message.content}
+        {message.status === "pending" ? <span className="typing" aria-label={t("replying")} role="status"><i /><i /><i /></span> :
+          <span dir="auto">{message.content}</span>}
         {message.status === "failed" && <div className="message-error">{message.error}</div>}
       </div>}
       {message.status === "ok" && message.action && (
-        <ActionCard action={message.action} onDecide={onDecide} deciding={deciding} error={decideError} />
+        <ActionCard action={message.action} onDecide={onDecide} deciding={deciding} error={decideError} onNavigate={onNavigate} />
       )}
       {message.attachments?.map((file) => <AttachmentRow key={file.id} file={file} />)}
-      {message.status === "failed" && <button className="text-button" onClick={onRetry}>{t("retry")}</button>}
+      {message.status === "failed" && <button className="text-button" disabled={deciding} onClick={onRetry}>{t("retry")}</button>}
+      {!mine && message.status === "ok" && message.content && <div className="reply-tools">
+        <button onClick={copyMessage}><Icon path={copy === "done" ? mdiCheck : mdiContentCopy} size={0.7} />
+          {t(copy === "done" ? "replyCopied" : "copyReply")}</button>
+        <button onClick={() => onQuote("“" + message.content + "”\n")}><Icon path={mdiFormatQuoteClose} size={0.78} />{t("quoteReply")}</button>
+        {copy === "failed" && <span role="alert">{t("copyFailed")}</span>}
+      </div>}
     </article>
   );
 }
@@ -1205,7 +1638,8 @@ const FIELD_LABELS = {
 } as const;
 
 /** A change to the register that a reply proposes; nothing is saved until it is confirmed. */
-function ActionCard({ action, onDecide, deciding, error }: {
+function ActionCard({ action, onDecide, deciding, error, onNavigate }: {
+  onNavigate: () => void;
   action: ChatAction;
   onDecide: (confirm: boolean) => void;
   deciding: boolean;
@@ -1251,7 +1685,7 @@ function ActionCard({ action, onDecide, deciding, error }: {
         </div>
       )}
       {action.status === "confirmed" && action.case_id && (
-        <Link className="text-button" to={localizedPath(`/cases/${action.case_id}`, location.search, lang)}>
+        <Link className="text-button" onClick={onNavigate} to={localizedPath(`/cases/${action.case_id}`, location.search, lang)}>
           {t("showCase")} <span className="ltr">{action.case_number}</span>
         </Link>
       )}
@@ -1496,7 +1930,7 @@ function CaseEditor() {
   if (isEdit && caseQuery.isError) return <ErrorPanel message={t("error")} />;
   return (
     <div className={`editor-layout ${isEdit && params.get("flow") !== "new" ? "editor-layout-review" : ""}`}>
-      <aside className="editor-results" dir={lang}>
+      <aside className="editor-results" dir={lang === "ar" ? "rtl" : "ltr"}>
         <Link className="back-link" to={localizedPath(isEdit ? `/cases/${id}` : "/cases", location.search, lang)}>
           <Icon path={lang === "ar" ? mdiArrowRight : mdiArrowLeft} size={0.8} />{isEdit ? t("backResults") : t("allCases")}
         </Link>
@@ -1516,7 +1950,7 @@ function CaseEditor() {
             <p>{t("aboutDescription")}</p></div>
         )}
       </aside>
-      <section className="editor-main" dir={lang}>
+      <section className="editor-main" dir={lang === "ar" ? "rtl" : "ltr"}>
         <PageHeading eyebrow={`STEP 0${step} / 02`} title={step === 1 ? t("stepOne") :
           isEdit && params.get("flow") !== "new" ? t("reviewBeforeSave") : t("stepTwo")} />
         {(params.get("suggest_failed") === "1" || suggestionFailed) &&
@@ -1708,7 +2142,7 @@ function AboutPage() {
     { title: t("featPrivate"), detail: t("featPrivateDetail"), icon: "private" },
   ];
   return (
-    <section className="about-page" dir={lang}>
+    <section className="about-page" dir={lang === "ar" ? "rtl" : "ltr"}>
       <div className="about-media">
         <video ref={videoRef} autoPlay muted playsInline preload="auto">
         <source src="/api/assets/about-video-user.mp4" type="video/mp4" />

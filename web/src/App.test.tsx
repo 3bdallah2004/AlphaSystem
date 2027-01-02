@@ -75,6 +75,7 @@ describe("application shell", () => {
     expect(calls).toBe(1);
   });
   beforeEach(() => {
+    sessionStorage.clear();
     localStorage.removeItem("alpha-search-history");
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -93,6 +94,7 @@ describe("application shell", () => {
 
   afterEach(() => {
     cleanup();
+    sessionStorage.clear();
     vi.unstubAllGlobals();
   });
 
@@ -548,8 +550,181 @@ describe("application shell", () => {
     ).toBe(true));
   });
 
+  describe("assistant tools", () => {
+    function mockConversation(messages: unknown[] = []) {
+      const sent: FormData[] = [];
+      const fallback = vi.mocked(fetch).getMockImplementation()!;
+      vi.mocked(fetch).mockImplementation(async (input, init) => {
+        if (!String(input).startsWith("/api/chat/messages")) return fallback(input, init);
+        if (init?.method === "POST") {
+          sent.push(init.body as FormData);
+          return Response.json({ message_id: 1, reply_id: 2, file_errors: [] }, { status: 202 });
+        }
+        return Response.json(messages);
+      });
+      return sent;
+    }
+
+    async function openAssistant() {
+      fireEvent.click(await screen.findByRole("button", { name: "Open the assistant" }));
+      return within(await screen.findByRole("dialog", { name: "Alpha assistant" }));
+    }
+
+    it("compares cases chosen across searches and waits for send", async () => {
+      const sent = mockConversation();
+      const fallback = vi.mocked(fetch).getMockImplementation()!;
+      vi.mocked(fetch).mockImplementation(async (input, init) => {
+        if (String(input).startsWith("/api/cases?")) return Response.json({
+          ...cases, count: 2, cases: [...cases.cases, {
+            ...cases.cases[0], id: 22, case_number: "ALP-2026-022", case_name: "Related file",
+          }],
+        });
+        return fallback(input, init);
+      });
+      renderApp("/cases?lang=en");
+      fireEvent.click(await screen.findByRole("button", { name: "Compare cases" }));
+      const panel = within(await screen.findByRole("dialog", { name: "Alpha assistant" }));
+      fireEvent.click(await panel.findByRole("checkbox", { name: /Sample case/ }));
+      fireEvent.change(panel.getByRole("searchbox"), { target: { value: "٠٢٢" } });
+      fireEvent.click(panel.getByRole("checkbox", { name: /Related file/ }));
+      fireEvent.click(panel.getByRole("button", { name: "Compare cases" }));
+      expect(panel.getByRole<HTMLTextAreaElement>("textbox").value).toContain("#17 and #22");
+      expect(sent).toHaveLength(0);
+      fireEvent.click(panel.getByRole("button", { name: "Send" }));
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0].has("case_id")).toBe(false);
+      expect(sent[0].get("text")).toContain("#17 and #22");
+    });
+
+    it("keeps the next draft when a slow send completes and handles a double Enter once", async () => {
+      let finish!: (value: Response) => void;
+      const sent: FormData[] = [];
+      const fallback = vi.mocked(fetch).getMockImplementation()!;
+      vi.mocked(fetch).mockImplementation(async (input, init) => {
+        if (String(input).startsWith("/api/chat/messages") && init?.method === "POST") {
+          sent.push(init.body as FormData);
+          return new Promise<Response>((resolve) => { finish = resolve; });
+        }
+        return fallback(input, init);
+      });
+      renderApp("/cases?lang=en");
+      const panel = await openAssistant();
+      const draft = panel.getByRole("textbox");
+      fireEvent.change(draft, { target: { value: "First question" } });
+      fireEvent.keyDown(draft, { key: "Enter" });
+      fireEvent.keyDown(draft, { key: "Enter" });
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(draft).toHaveValue("");
+      fireEvent.change(draft, { target: { value: "Another question" } });
+      finish(Response.json({ message_id: 1, reply_id: 2 }));
+      await waitFor(() => expect(panel.getByRole("button", { name: "Send" })).toBeEnabled());
+      expect(draft).toHaveValue("Another question");
+    });
+
+    it("keeps a failed draft, reuses its request ID and reports rejected attachments", async () => {
+      const sent: FormData[] = [];
+      const fallback = vi.mocked(fetch).getMockImplementation()!;
+      vi.mocked(fetch).mockImplementation(async (input, init) => {
+        if (!String(input).startsWith("/api/chat/messages") || init?.method !== "POST") return fallback(input, init);
+        sent.push(init.body as FormData);
+        return sent.length === 1
+          ? Response.json({ error: { message: "Network issue" } }, { status: 502 })
+          : Response.json({ message_id: 1, reply_id: 2, file_errors: ["example.zip rejected"] });
+      });
+      renderApp("/cases?lang=en");
+      const panel = await openAssistant();
+      const draft = panel.getByRole("textbox");
+      fireEvent.change(draft, { target: { value: "Check these notes" } });
+      fireEvent.change(panel.getByLabelText("Add attachments"), {
+        target: { files: [new File(["notes"], "example.zip")] },
+      });
+      fireEvent.keyDown(draft, { key: "Enter", isComposing: true });
+      fireEvent.keyDown(draft, { key: "Enter", shiftKey: true });
+      expect(sent).toHaveLength(0);
+      fireEvent.keyDown(draft, { key: "Enter" });
+      expect(await panel.findByRole("alert")).toHaveTextContent("Network issue");
+      expect(draft).toHaveValue("Check these notes");
+      expect(panel.getByText("example.zip")).toBeInTheDocument();
+      fireEvent.click(panel.getByRole("button", { name: "Send" }));
+      expect(await panel.findByText("example.zip rejected")).toBeInTheDocument();
+      expect(sent[0].get("request_id")).toBeTruthy();
+      expect(sent[1].get("request_id")).toBe(sent[0].get("request_id"));
+      expect(draft).toHaveValue("");
+    });
+
+    it("prepares an editable question from the selected report section before sending it to the open case", async () => {
+      const sent = mockConversation();
+      renderApp("/cases/17?lang=en");
+      fireEvent.click(await screen.findByRole("button", { name: /Ask Alpha.*Incident summary/i }));
+      const chat = within(await screen.findByRole("dialog", { name: "Alpha assistant" }));
+      const draft = chat.getByPlaceholderText<HTMLTextAreaElement>("Write a message or attach a file…");
+      await waitFor(() => expect(draft.value).toContain(caseDetail.report["Incident summary"]));
+      const edited = draft.value + "\nWhich details need verification?";
+      fireEvent.change(draft, { target: { value: edited } });
+      expect(sent).toHaveLength(0);
+      fireEvent.click(chat.getByRole("button", { name: "Send" }));
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0].get("text")).toBe(edited);
+      expect(sent[0].get("case_id")).toBe("17");
+    });
+
+    it("keeps files across selections and sends only the attachments left in the draft", async () => {
+      const sent = mockConversation();
+      renderApp("/cases?lang=en");
+      const chat = await openAssistant();
+      const input = screen.getByRole("dialog", { name: "Alpha assistant" }).querySelector('input[type="file"]')!;
+      for (const name of ["first.txt", "second.txt"]) {
+        fireEvent.change(input, { target: { files: [new File([name], name, { type: "text/plain" })] } });
+      }
+      fireEvent.click(chat.getByRole("button", { name: /Remove attachment.*first\.txt/i }));
+      expect(chat.queryByText("first.txt")).not.toBeInTheDocument();
+      fireEvent.click(chat.getByRole("button", { name: "Send" }));
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0].getAll("files").map((file) => (file as File).name)).toEqual(["second.txt"]);
+      expect(sent[0].has("case_id")).toBe(false);
+    });
+
+    it("keeps the answer with a matching question while searching the conversation", async () => {
+      const base = { case_id: 0, status: "ok", attachments: [], error: null };
+      mockConversation([
+        { ...base, id: 1, role: "user", content: "Where is the invoice?", reply_to: null },
+        { ...base, id: 2, role: "assistant", content: "See the second attachment.", reply_to: 1 },
+        { ...base, id: 3, role: "user", content: "What is the timeline?", reply_to: null },
+        { ...base, id: 4, role: "assistant", content: "The first event was at noon.", reply_to: 3 },
+      ]);
+      renderApp("/cases?lang=en");
+      const chat = await openAssistant();
+      await chat.findByText("The first event was at noon.");
+      fireEvent.click(chat.getByRole("button", { name: "Search conversation" }));
+      fireEvent.change(chat.getByRole("searchbox", { name: "Search conversation" }), { target: { value: "INVOICE" } });
+      const panel = screen.getByRole("dialog", { name: "Alpha assistant" });
+      expect(panel).toHaveTextContent("Where is the invoice?");
+      expect(panel).toHaveTextContent("See the second attachment.");
+      expect(panel).not.toHaveTextContent("What is the timeline?");
+      expect(panel).not.toHaveTextContent("The first event was at noon.");
+    });
+
+    it("keeps a quick question unsent and restores its draft only when returning to that case", async () => {
+      const sent = mockConversation();
+      renderApp("/cases/17?lang=en");
+      await screen.findByRole("heading", { name: "Sample case" });
+      const chat = await openAssistant();
+      fireEvent.click(await chat.findByRole("button", { name: "Case brief" }));
+      const draft = () => screen.getByPlaceholderText<HTMLTextAreaElement>("Write a message or attach a file…");
+      const question = draft().value;
+      expect(question).toMatch(/summarize/i);
+      fireEvent.click(screen.getByRole("link", { name: /^Alpha/ }));
+      await screen.findByRole("heading", { name: "All cases" });
+      expect(draft()).toHaveValue("");
+      fireEvent.change(draft(), { target: { value: "A register question" } });
+      fireEvent.click(await screen.findByRole("link", { name: "Open case" }));
+      await screen.findByRole("heading", { name: "Sample case" });
+      expect(draft()).toHaveValue(question);
+      expect(sent).toHaveLength(0);
+    });
+  });
+
   it("offers one global assistant that sends the open case with each question", async () => {
-    sessionStorage.clear();
     const sent: FormData[] = [];
     vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -583,11 +758,60 @@ describe("application shell", () => {
     await waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0].get("text")).toBe("Which cases look related?");
     expect(sent[0].get("case_id")).toBe("17");
-    sessionStorage.clear();
+  });
+
+  it("edits the account name and uses it for new chat messages", async () => {
+    const requests: Array<{ url: string; method: string; body?: string }> = [];
+    vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      requests.push({ url, method, body: typeof init?.body === "string" ? init.body : undefined });
+      if (url.startsWith("/api/health")) {
+        return new Response(JSON.stringify({ level: "success", message: "ready" }), { status: 200 });
+      }
+      if (url.startsWith("/api/auth/me") && method === "PATCH") {
+        return new Response(JSON.stringify({
+          id: 1, provider: "google", name: "Test user", display_name: "Chosen investigator",
+          email: "test@example.com", picture: null, role: "user",
+        }), { status: 200 });
+      }
+      if (url.startsWith("/api/chat/messages") && method === "POST") {
+        return new Response(JSON.stringify({ message_id: 1, reply_id: 2 }), { status: 202 });
+      }
+      if (url.startsWith("/api/chat/messages") && requests.some((sent) => sent.method === "POST")) {
+        return new Response(JSON.stringify([{
+          id: 1, case_id: 0, role: "user", content: "A new message", status: "ok", error: null, reply_to: null, attachments: [],
+        }]), { status: 200 });
+      }
+      if (url.startsWith("/api/cases")) {
+        return new Response(JSON.stringify(cases), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+    renderApp("/cases?lang=en");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Account: Test user" }));
+    const account = screen.getByRole("dialog", { name: "Account details" });
+    expect(within(account).getByText("test@example.com")).toBeInTheDocument();
+    expect(within(account).getByText("Google")).toBeInTheDocument();
+    fireEvent.change(within(account).getByLabelText("Investigator name"), {
+      target: { value: "Chosen investigator" },
+    });
+    fireEvent.click(within(account).getByRole("button", { name: "Save name" }));
+    expect(await within(account).findByRole("status")).toHaveTextContent("Name updated.");
+    expect(requests.find(({ method, url }) => method === "PATCH" && url.startsWith("/api/auth/me"))?.body)
+      .toBe(JSON.stringify({ display_name: "Chosen investigator" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Open the assistant" }));
+    const chat = await screen.findByRole("dialog", { name: "Alpha assistant" });
+    fireEvent.change(within(chat).getByPlaceholderText("Write a message or attach a file…"), {
+      target: { value: "A new message" },
+    });
+    fireEvent.click(within(chat).getByRole("button", { name: "Send" }));
+    expect(await within(chat).findByText("Chosen investigator")).toBeInTheDocument();
   });
 
   it("applies a change proposed in the conversation only after it is confirmed", async () => {
-    sessionStorage.clear();
     const action = {
       type: "update_case", status: "pending", case_id: 17, case_number: "ALP-2026-017", case_name: "Sample case",
       changes: [{ field: "severity", before: "medium", after: "high" }], append_text: null, error: null,
@@ -634,7 +858,6 @@ describe("application shell", () => {
     await waitFor(() => expect(
       vi.mocked(fetch).mock.calls.filter(([input]) => String(input).startsWith("/api/cases?")).length,
     ).toBeGreaterThan(casesFetched));
-    sessionStorage.clear();
   });
 
   it("sends old per-case conversation links to the case report", async () => {
@@ -660,5 +883,22 @@ describe("application shell", () => {
     fireEvent.click(screen.getByRole("link", { name: /^Alpha/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Leave page" }));
     expect(await screen.findByRole("heading", { name: "All cases" })).toBeInTheDocument();
+  });
+
+  it("shows an error when sign-out fails", async () => {
+    vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/auth/logout") return new Response("{}", { status: 500 });
+      if (String(input).startsWith("/api/health")) {
+        return new Response(JSON.stringify({ level: "success", message: "ready" }), { status: 200 });
+      }
+      if (String(input).startsWith("/api/cases")) {
+        return new Response(JSON.stringify(cases), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+    renderApp("/cases?lang=en");
+    fireEvent.click(await screen.findByRole("button", { name: "Account: Test user" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Unable to sign out. Please try again.");
   });
 });
